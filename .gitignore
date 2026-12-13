@@ -1,0 +1,24 @@
+# Local agent installations, settings and working notes
+/.agents/skills/
+/skills-lock.json
+/.codex/
+/.claude/
+/.scratch/
+
+# Private configuration and runtime state
+.env
+.env.*
+!.env.example
+/.cadence/
+/secrets/
+
+# Generated output
+/build/
+/dist/
+/coverage/
+*.log
+
+# Editor and OS files
+.DS_Store
+.idea/
+.vscode/
