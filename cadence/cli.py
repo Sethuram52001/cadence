@@ -32,11 +32,11 @@ def main(argv=None, *, adapters=None):
         return 1
 
 
-def run(data, output, adapters):
+def run(data, output, adapters, *, emit_brief=True):
     output.mkdir(parents=True, exist_ok=True)
     review = {"attempts": [], "status": "ready for review", "recommendation": ""}
     try:
-        compare(data, output, adapters, review)
+        compare(data, output, adapters, review, emit_brief=emit_brief)
     except (OSError, ValueError) as error:
         review.update(status="inconclusive", reason=str(error))
         print(f"inconclusive: {error}", file=sys.stderr)
@@ -44,7 +44,7 @@ def run(data, output, adapters):
     return int(review["status"] == "inconclusive")
 
 
-def compare(data, output, adapters, review):
+def compare(data, output, adapters, review, *, emit_brief=True):
     articles, coverage = freeze(data)
     review.update(cutoff=data["cutoff"], coverage=coverage)
     print(json.dumps({"coverage": coverage}), file=sys.stderr)
@@ -71,7 +71,8 @@ def compare(data, output, adapters, review):
             brief = evaluate(provider, adapters[kind], request, attempt, plan, retries, budget)
             filename = f"{kind}.md" if len(providers) == 1 else f"{index}-{kind}.md"
             (output / filename).write_bytes(brief.encode())
-            sys.stdout.write(brief)
+            if emit_brief:
+                sys.stdout.write(brief)
             attempt.update(file=filename, reading_seconds=None, memory_pressure="unknown",
                            selection_notes="", fact_checks="", link_checks="", useful=None)
         except (ValueError, OSError) as error:

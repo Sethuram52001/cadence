@@ -18,6 +18,9 @@ With the project environment active, run a brief from the repository root.
 python3 -m cadence .cadence/daily.json --output .cadence/brief
 ```
 
+[Run the brief through Temporal](docs/temporal-integration.md) to use a
+worker, PostgreSQL run history, and local file publication.
+
 ## Product and architecture
 
 - [Product vision](docs/product/vision.md)
