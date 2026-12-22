@@ -1,14 +1,27 @@
 # Cadence
 
-A personal automation engine for everyday routines and continuous learning.
+Cadence is a personal automation engine for everyday routines and
+continuous learning. Its first workflow, the Technology Brief, turns a
+recent article export into a short overview with optional details and
+links to the original sources.
 
-Cadence is in early development. There is no runnable CLI yet.
-Read the [product vision](docs/product/vision.md) for the intended scope.
-The [MVP requirements](docs/specs/product-requirements.md) describe the
-expected behavior and acceptance examples.
+## Technology Brief
 
-## Architecture decisions
+[Prepare an article export](docs/article-export.md) and configure the
+provider authorized to receive it. The initial daily model is GPT-6
+Luna through the [Codex CLI](docs/codex.md). See the [AI guardrails](docs/ai-guardrails.md)
+for validation, batching, and retries.
 
+With the project environment active, run a brief from the repository root.
+
+```sh
+python3 -m cadence .cadence/daily.json --output .cadence/brief
+```
+
+## Product and architecture
+
+- [Product vision](docs/product/vision.md)
+- [MVP requirements](docs/specs/product-requirements.md)
 - [Python, the local daemon and on-demand jobs](docs/adr/0001-workflow-execution.md)
 - [Run history and artifact storage](docs/adr/0002-history-and-artifacts.md)
 - [Portable AI integration and model selection](docs/adr/0003-model-selection.md)
@@ -16,7 +29,17 @@ expected behavior and acceptance examples.
 
 ## Development
 
-Run `make verify` with Git and Make to check repository hygiene.
+Development and CI use the [pinned Python version](.python-version).
+With pyenv and [uv](https://docs.astral.sh/uv/) installed, set up the
+project from the repository root.
+
+```sh
+pyenv install -s
+uv sync --locked
+source .venv/bin/activate
+make verify
+```
+
 See [AGENTS.md](AGENTS.md) for the development workflow and what belongs in Git.
 
 [MIT license](LICENSE)

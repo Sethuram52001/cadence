@@ -1,0 +1,7 @@
+[project]
+name = "cadence"
+version = "0.1.0.dev0"
+requires-python = ">=3.15"
+dependencies = [
+    "pydantic>=2.12,<3",
+]

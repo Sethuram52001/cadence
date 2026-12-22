@@ -11,8 +11,9 @@ Keep workflow identifiers, history and commands independent of that name.
 3. Write one failing test through a public interface, implement the smallest change
    that passes it, then repeat. Use controlled time, isolated data and fake providers.
    Routine tests must run offline and must never send real notifications.
-4. Run relevant checks and `make verify`. It currently checks repository hygiene
-   only. Add native tests, build checks and CI with the first application code.
+4. Run relevant checks and `make verify`. It checks repository hygiene,
+   runs the offline Python tests and builds and launches the CLI archive.
+   CI runs the same command.
 5. Review the full change against the request. Use `git diff HEAD` for tracked files
    and inspect new files from `git ls-files --others --exclude-standard` separately.
    Report which examples passed, what failed and what remains unverified.
