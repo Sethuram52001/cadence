@@ -1,0 +1,64 @@
+{
+  "cutoff": "2025-01-08T08:00:00Z",
+  "shared": {"count": 5},
+  "workflow": {
+    "id": "example-daily",
+    "publishers": ["Example Engineering"],
+    "primary": ["Backend engineering", "Developer tools"],
+    "secondary": ["Storage"]
+  },
+  "providers": [
+    {"kind": "fake", "model": "first", "authorized": true},
+    {"kind": "fake", "model": "last", "authorized": true}
+  ],
+  "listings": [
+    {
+      "publisher": "Example Engineering",
+      "first": "https://example.org/news",
+      "pages": [
+        {
+          "url": "https://example.org/news",
+          "next": null,
+          "articles": [
+            {
+              "title": "A smaller index",
+              "url": "https://example.org/index",
+              "published": "2025-01-08T07:00:00Z",
+              "body": "The sample database now skips empty rows in its index, reducing memory use on sparse data. The index stores a key only when a row contains a searchable value."
+            },
+            {
+              "title": "Queues under load",
+              "url": "https://example.org/queues",
+              "published": "2025-01-08T05:30:00Z",
+              "body": "A bounded queue now rejects excess work early so accepted requests finish on time. The sender can retry after a delay instead of holding a connection open."
+            },
+            {
+              "title": "Faster test feedback",
+              "url": "https://example.org/tests",
+              "published": "2025-01-07T23:00:00Z",
+              "body": "The example test runner now runs recently failed tests first to shorten the wait for useful feedback. It still runs the full suite to catch regressions."
+            },
+            {
+              "title": "Safer retries",
+              "url": "https://example.org/retries",
+              "published": "2025-01-07T16:00:00Z",
+              "body": "A stable request ID prevents duplicate jobs when the client misses a response. The queue returns the existing job when the same ID arrives again."
+            },
+            {
+              "title": "Incremental builds",
+              "url": "https://example.org/builds",
+              "published": "2025-01-07T13:45:00Z",
+              "body": "Builds now reuse unchanged outputs so small edits require less work. Cache keys include both source files and compiler options."
+            },
+            {
+              "title": "Less noisy traces",
+              "url": "https://example.org/traces",
+              "published": "2025-01-06T20:00:00Z",
+              "body": "The tracing service keeps slow requests for diagnosis while dropping most routine traces. Sampling after completion allows the decision to depend on total latency."
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

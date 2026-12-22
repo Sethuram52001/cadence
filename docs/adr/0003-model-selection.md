@@ -1,6 +1,7 @@
 # 0003 — Keep AI provider choices outside workflow logic
 
-Accepted for the interface and selection rules. Provider selection is pending.
+Accepted for the interface and selection rules. GPT-6 Luna is the initial
+model choice for the daily Technology Brief.
 
 ## Context
 
@@ -29,11 +30,18 @@ across providers. Reject incompatible settings before sending any content.
 
 ## Provider comparison
 
+Use GPT-6 Luna through the Codex CLI for the daily Technology Brief for
+now. In the first live comparison on the same 17 public posts, Luna
+produced the more accurate brief and completed its successful run
+faster than the local Qwen 3.5 4B. Select it in the daily workflow's
+provider configuration. The offline example continues to use fake
+providers. Remote scheduling and other workflows have separate
+provider decisions.
+
 The [MVP baseline](../specs/product-requirements.md#data-sharing-and-ai)
-remains one external provider across execution modes pending review.
-Compare Ollama and the Codex CLI on the same approved public articles.
-Try JSON Schema for validated outputs and evaluate Open Responses for
-compatible HTTP endpoints. These are prototype candidates.
+remains one external provider across execution modes. Keep comparing
+local alternatives on the same approved public articles as needed.
+Evaluate Open Responses for compatible HTTP endpoints.
 
 Switch adapters by configuration alone. Verify source references, factual
 accuracy and output structure. Measure latency, memory pressure and usage.

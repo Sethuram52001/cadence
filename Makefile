@@ -1,7 +1,19 @@
-.PHONY: verify
+PYTHON ?= $(if $(wildcard .venv/bin/python3),.venv/bin/python3,python3)
+.PHONY: verify hygiene check-python test build
 
-# Add the application test and build targets here once the first workflow exists.
-verify:
+verify: hygiene test build
+
+check-python:
+	@$(PYTHON) -m cadence --help > /dev/null
+
+test: check-python
+	$(PYTHON) -m unittest discover
+
+build: check-python
+	$(PYTHON) tools/build.py
+	$(PYTHON) build/cadence.pyz --help > /dev/null
+
+hygiene:
 	@git diff --check HEAD
 	@set -e; \
 	tracked=$$(git ls-files --cached --ignored --exclude-per-directory=.gitignore); \
