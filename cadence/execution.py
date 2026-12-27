@@ -71,7 +71,8 @@ class ExecutionEngine:
         self.history.update(run, ready)
         return ready
 
-    def deliver(self, run_id: str, destination: Destination) -> Run:
+    def deliver(self, run_id: str, destination: Destination, *,
+                on_failure: Callable[[Run, Exception], None] | None = None) -> Run:
         run = self.history.read(run_id)
         if run.status == "published":
             return run
@@ -86,7 +87,12 @@ class ExecutionEngine:
 
         pending = replace(run, status="publishing", delivery_attempts=run.delivery_attempts + 1)
         self.history.update(run, pending)
-        destination.publish(run.id, run.artifact)
+        try:
+            destination.publish(run.id, run.artifact)
+        except Exception as error:
+            if on_failure is not None:
+                on_failure(pending, error)
+            raise
         return self._published(pending)
 
     def _published(self, run: Run) -> Run:

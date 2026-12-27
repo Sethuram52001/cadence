@@ -56,3 +56,11 @@ class PostgresHistory:
             )
             if result.rowcount != 1:
                 raise RuntimeError("Run changed before the update")
+
+    def record_publication_failure(self, run_id: str, attempt: int, reason: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO cadence.publication_failures (run_id, attempt, reason)
+                   VALUES (%s, %s, %s)""",
+                (run_id, attempt, reason),
+            )

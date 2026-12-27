@@ -20,6 +20,7 @@ python3 -m cadence .cadence/daily.json --output .cadence/brief
 
 [Run the brief through Temporal](docs/temporal-integration.md) to use a
 worker, PostgreSQL run history, and local file publication.
+[Publish a saved brief for Apple Notes](docs/apple-notes.md) to try iPhone pickup.
 
 ## Product and architecture
 
@@ -42,6 +43,9 @@ uv sync --locked
 source .venv/bin/activate
 make verify
 ```
+
+With Node.js 22 or later installed, `make verify` also runs the offline
+iPhone authentication simulations. CI requires these checks.
 
 See [AGENTS.md](AGENTS.md) for the development workflow and what belongs in Git.
 
