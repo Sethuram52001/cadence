@@ -8,6 +8,9 @@ check-python:
 
 test: check-python
 	$(PYTHON) -m unittest discover
+	@if command -v node >/dev/null; then node --test tests/iphone-auth.test.mjs; \
+	elif test -n "$$CI"; then echo "Node.js required for iPhone simulations in CI"; exit 1; \
+	else echo "Skipping iPhone simulations (Node.js unavailable)"; fi
 
 build: check-python
 	$(PYTHON) tools/build.py
