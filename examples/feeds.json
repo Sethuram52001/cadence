@@ -1,0 +1,13 @@
+{
+  "workflow": {
+    "id": "example-daily",
+    "publishers": ["Example Engineering"],
+    "count": 1,
+    "primary": ["Backend engineering"],
+    "secondary": ["Storage"]
+  },
+  "feeds": {
+    "Example Engineering": {"url": "https://example.org/feed.xml"}
+  },
+  "providers": [{"kind": "fake", "model": "first", "authorized": true}]
+}
