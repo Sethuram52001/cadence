@@ -1,0 +1,207 @@
+"""Install a dedicated n8n schema and run one private, local Technology Brief."""
+from getpass import getpass
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+import psycopg
+from psycopg import sql
+
+from cadence.notes import SupabaseStorage
+from .worker import run
+
+ROOT = Path(__file__).resolve().parents[2]
+STACK = ROOT / 'n8n'
+HOME = ROOT / '.cadence/n8n-supabase'
+MIGRATION = ROOT / 'migrations/003_n8n_queue.sql'
+
+
+def private_value(name):
+    path = HOME / name
+    if not path.exists():
+        with path.open('x') as stream:
+            stream.write(secrets.token_hex(32))
+    if path.stat().st_mode & 0o077 or not path.is_file() or path.is_symlink():
+        raise SystemExit(f"Check permissions for {name} in the private directory.")
+    value = path.read_text()
+    if len(value) != 64:
+        raise SystemExit(f"Check saved {name} before proceeding.")
+    return value
+
+
+def install(admin, project, settings):
+    with psycopg.connect(**settings, user='postgres.' + project, password=admin) as db:
+        db.execute("SELECT pg_advisory_xact_lock(hashtext('cadence-n8n-install'))")
+        db.execute("SELECT id FROM cadence.execution_runs LIMIT 0")
+        existing = db.execute("""
+            SELECT to_regnamespace('n8n') IS NOT NULL, to_regclass('cadence.steps') IS NOT NULL,
+                   EXISTS (SELECT FROM pg_roles WHERE rolname='n8n_app'),
+                   EXISTS (SELECT FROM pg_roles WHERE rolname='cadence_flow')
+        """).fetchone()
+        marker = HOME / 'installed'
+        if any(existing):
+            if not all(existing) or not marker.exists() or marker.read_text() != project:
+                raise SystemExit("Existing objects found outside this installation. Stopped before changes.")
+            for name in ('editor_key', 'n8n_app', 'cadence_flow'):
+                if not (HOME / name).is_file():
+                    raise SystemExit("Missing local n8n keys. Restore them before continuing.")
+            return
+        if marker.exists():
+            raise SystemExit("The existing installation marker disagrees with the database.")
+        private_value('editor_key')
+        for role in ('n8n_app', 'cadence_flow'):
+            verifier = db.pgconn.encrypt_password(private_value(role).encode(),
+                                                  role.encode(), b'scram-sha-256')
+            db.execute(sql.SQL('CREATE ROLE {} LOGIN PASSWORD {}').format(
+                sql.Identifier(role), sql.Literal(verifier.decode())))
+        db.execute(MIGRATION.read_text())
+        db.execute("ALTER ROLE n8n_app SET search_path = n8n, pg_catalog")
+    marker.write_text(project)
+    print("Supabase migration committed.", flush=True)
+
+
+def deploy(project, settings, *, update_schedule=False):
+    env = dict(os.environ, CADENCE_PROJECT=project, CADENCE_POOLER=settings['host'],
+               CADENCE_N8N_HOME=str(HOME), CADENCE_CA=settings['sslrootcert'])
+    def compose(*args):
+        subprocess.run(['docker','compose','-p','cadence-supabase','-f',
+                        str(STACK / 'deploy/supabase.yaml'), *args], check=True, env=env)
+
+    def cli(*args, mounts=()):
+        compose('run','--rm','-T','--no-deps',*mounts,'n8n',*args)
+
+    if update_schedule:
+        compose('stop','n8n')
+        try:
+            cli('import:workflow','--input=/tmp/parent.json',
+                mounts=('-v', f'{HOME}/scheduled/main.json:/tmp/parent.json:ro'))
+            cli('publish:workflow','--id=cadenceLiveMain')
+        finally:
+            compose('up','-d','--wait')
+        return
+    if (HOME / 'deployed').exists():
+        compose('up','-d','--wait')
+        return
+    print("Starting n8n schema migrations. The first startup may take several minutes.", flush=True)
+    compose('up','-d','--wait')
+    compose('stop','n8n')
+    credential = dict(id='cadenceLivePg', name='Cadence Supabase Queue', type='postgres',
+                      data=dict(host=settings['host'],database='postgres',port=5432,
+                                user='cadence_flow.' + project, password=private_value('cadence_flow'),
+                                ssl='require', allowUnauthorizedCerts=False))
+    with tempfile.TemporaryDirectory(dir=HOME) as folder:
+        path = Path(folder) / 'credential.json'
+        path.write_text(json.dumps([credential]))
+        cli('import:credentials','--input=/tmp/queue.json',mounts=('-v',f'{path}:/tmp/queue.json:ro'))
+    cli('import:workflow','--separate','--input=/tmp/workflows',
+        mounts=('-v',f'{HOME}/workflows:/tmp/workflows:ro'))
+    for name in ('cadenceLiveStep','cadenceLiveMain'):
+        cli('publish:workflow','--id='+name)
+    compose('up','-d','--wait')
+    (HOME / 'deployed').touch()
+
+
+def main(admin, worker, key, publisher, *, resume_id=None, scheduled=None, catch_up=False, check_only=False):
+    os.umask(0o077)
+    HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.environ.setdefault('CADENCE_CODEX_HOME', str(Path.home()/'.codex'))
+    if not shutil.which('codex') or not (Path(os.environ['CADENCE_CODEX_HOME'])/'auth.json').is_file():
+        raise SystemExit("Codex CLI login required.")
+    params = json.loads((HOME / 'connection.json').read_text())
+    project = params['project']
+    settings = dict(host=params['host'], port=5432, dbname='postgres', sslmode='verify-full',
+                    sslrootcert=params['ca'], connect_timeout=20)
+    config = ROOT / '.cadence/autonomous-trial/feeds.json'
+    if not config.is_file() or not Path(settings['sslrootcert']).is_file():
+        raise SystemExit("Missing feed configuration or Supabase CA.")
+    try:
+        if not scheduled and not check_only:
+            subprocess.run(['npm','--prefix',str(STACK),'run','build','--',str(HOME/'workflows'),
+                            '--live'], check=True)
+        if admin is None:
+            if (HOME / 'installed').read_text() != project:
+                raise SystemExit("Project mismatch. Check the installation marker.")
+        else:
+            install(admin, project, settings)
+        if not scheduled and not check_only:
+            deploy(project, settings)
+        dsn = psycopg.conninfo.make_conninfo(**settings, user='cadence_worker.'+project, password=worker)
+        with psycopg.connect(dsn) as db:
+            if db.execute("SELECT current_user").fetchone() != ('cadence_worker',):
+                raise SystemExit("Unexpected worker role.")
+            db.execute("SELECT id FROM cadence.execution_runs LIMIT 0")
+        import http.client
+        def auth(path, token=None):
+            conn = http.client.HTTPSConnection(project+'.supabase.co',timeout=20)
+            headers = {'apikey':key, 'Content-Type':'application/json'}
+            if token:
+                headers['Authorization'] = 'Bearer '+token
+            try:
+                body = {} if token else {'email':params['publisher'], 'password':publisher}
+                conn.request('POST','/auth/v1/'+path,json.dumps(body),headers)
+                response = conn.getresponse()
+                if response.status not in (200,204):
+                    raise RuntimeError('Publisher authentication failed')
+                return json.loads(response.read() or b'{}')
+            finally:
+                conn.close()
+        def latest():
+            with psycopg.connect(**settings, user='n8n_app.' + project,
+                                 password=private_value('n8n_app')) as editor:
+                return editor.execute(
+                    'SELECT id, status FROM n8n.execution_entity WHERE "workflowId" = %s '
+                    'ORDER BY id DESC LIMIT 1', ('cadenceLiveMain',)
+                ).fetchone()
+
+        before = None if check_only else latest()
+        token = auth('token?grant_type=password')['access_token']
+        try:
+            if check_only:
+                print("Worker access and publisher sign-in PASS")
+                return
+            result = run(config, HOME / 'results', dsn, SupabaseStorage(project,key,token),
+                         resume_id=resume_id, scheduled=scheduled, catch_up=catch_up)
+            print('Local brief:',result)
+            for _ in range(15):
+                completed = latest()
+                if completed and (not before or completed[0] > before[0] or
+                                  ((resume_id or scheduled) and completed[0] == before[0])):
+                    if completed[1] == 'success':
+                        print('n8n execution', completed[0], 'PASS | http://127.0.0.1:15680')
+                        return
+                    if completed[1] in ('error', 'crashed', 'canceled'):
+                        break
+                time.sleep(2)
+            raise SystemExit('Storage verified. Check the n8n parent execution before any further action.')
+        finally:
+            try:
+                auth('logout?scope=local', token)
+            except Exception:
+                print('Publisher logout unconfirmed.')
+    except Exception as error:
+        print('Stopped:',type(error).__name__,getattr(error,'sqlstate',None) or '')
+        if type(error) is RuntimeError:
+            print(str(error)[:180])
+        if isinstance(error, psycopg.Error) and error.sqlstate:
+            message = error.diag.message_primary or ''
+            if 'password' not in message.lower():
+                print(message[:160])
+        raise SystemExit(1) from None
+
+
+def cli():
+    if not sys.stdin.isatty():
+        raise SystemExit('Use an interactive terminal.')
+    admin = None if (HOME / 'installed').is_file() else getpass('Project database password: ')
+    main(admin, getpass('cadence_worker password: '), getpass('Publishable key: ').strip(),
+         getpass('Publisher password: '))
+
+
+if __name__ == "__main__":
+    cli()

@@ -1,0 +1,12 @@
+{
+  "name": "cadence-n8n-workflows",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test *.test.mjs",
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@n8n/workflow-sdk": "1.7.3"
+  }
+}
