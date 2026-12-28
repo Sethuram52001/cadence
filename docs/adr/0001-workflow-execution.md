@@ -1,6 +1,6 @@
 # 0001 — Run Python workflows locally and on demand
 
-Accepted for the MVP. Selection of an orchestration engine is pending.
+Updated by [0005 — Local n8n](0005-local-n8n.md). n8n now orchestrates the local brief.
 
 ## Context
 
