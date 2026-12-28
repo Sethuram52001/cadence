@@ -5,14 +5,15 @@ import json
 import sys
 from pathlib import Path
 
-from . import codex, fake, ollama
+from . import codex, compatible, fake, ollama
 from .batching import minimum_calls
 from .brief import make_request
 from .evaluation import evaluate, prepare
 from .guardrails import CallBudget, Policy, Provider, check_input, decode_document
 from .pool import freeze
 
-PROVIDERS = {"fake": fake.generate, "ollama": ollama.generate, "codex": codex.generate}
+PROVIDERS = {"fake": fake.generate, "ollama": ollama.generate, "codex": codex.generate,
+             "compatible": compatible.generate}
 SETTINGS = {"fake": fake.FakeProvider, "ollama": ollama.OllamaProvider, "codex": Provider}
 
 

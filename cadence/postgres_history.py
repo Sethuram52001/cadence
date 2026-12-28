@@ -4,7 +4,7 @@ from contextlib import contextmanager
 
 import psycopg
 
-from .execution import Run
+from .execution import HistoryUnavailable, Run
 
 
 class PostgresHistory:
@@ -17,7 +17,7 @@ class PostgresHistory:
             with psycopg.connect(self.dsn, connect_timeout=5, prepare_threshold=None) as connection:
                 yield connection
         except psycopg.Error:
-            raise ConnectionError("Cadence history is unavailable") from None
+            raise HistoryUnavailable("Cadence history is unavailable") from None
 
     def claim(self, run: Run) -> bool:
         with self._connect() as connection:

@@ -7,9 +7,11 @@ links to the original sources.
 
 ## Technology Brief
 
-[Prepare an article export](docs/article-export.md) and configure the
+[Collect RSS or Atom feeds](docs/article-export.md#collect-publisher-feeds) or
+[prepare an article export](docs/article-export.md) and configure the
 provider authorized to receive it. The initial daily model is GPT-6
-Luna through the [Codex CLI](docs/codex.md). See the [AI guardrails](docs/ai-guardrails.md)
+Luna through the [Codex CLI](docs/codex.md). You can also configure an
+[OpenAI-compatible endpoint](docs/compatible.md). See the [AI guardrails](docs/ai-guardrails.md)
 for validation, batching, and retries.
 
 With the project environment active, run a brief from the repository root.
@@ -18,9 +20,17 @@ With the project environment active, run a brief from the repository root.
 python3 -m cadence .cadence/daily.json --output .cadence/brief
 ```
 
-[Run the brief through Temporal](docs/temporal-integration.md) to use a
-worker, PostgreSQL run history, and local file publication.
-[Publish a saved brief for Apple Notes](docs/apple-notes.md) to try iPhone pickup.
+## Daily execution
+
+[Local n8n](docs/adr/0005-local-n8n.md) schedules the brief at 08:00 IST.
+The [workflow definitions](n8n/workflows.ts) coordinate the
+[Python worker](cadence/n8n/worker.py) through the
+[Supabase queue](migrations/003_n8n_queue.sql).
+See [Mac setup and controls](docs/unattended.md) and
+[Apple Notes pickup](docs/apple-notes.md).
+
+The [Temporal experiment](docs/temporal-integration.md) and
+[on-demand job](docs/daily-job.md) are separate execution paths.
 
 ## Product and architecture
 
@@ -46,6 +56,9 @@ make verify
 
 With Node.js 22 or later installed, `make verify` also runs the offline
 iPhone authentication simulations. CI requires these checks.
+
+For workflow development, use Node.js 24 and run `npm --prefix n8n ci`
+followed by `npm --prefix n8n test`. See [n8n development](n8n/README.md).
 
 See [AGENTS.md](AGENTS.md) for the development workflow and what belongs in Git.
 

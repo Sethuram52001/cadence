@@ -17,7 +17,7 @@ from temporalio.worker import Worker
 
 from .execution import ExecutionEngine, Occurrence
 from .postgres_history import PostgresHistory
-from .temporal_artifacts import BriefArtifacts
+from .artifacts import BriefArtifacts
 from .temporal_execution import Activities, LocalOccurrence
 
 

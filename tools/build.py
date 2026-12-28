@@ -7,5 +7,5 @@ target = Path("build/cadence.pyz")
 target.parent.mkdir(exist_ok=True)
 with ZipFile(target, "w") as archive:
     archive.write("cadence/__main__.py", "__main__.py")
-    for module in sorted(Path("cadence").glob("*.py")):
+    for module in sorted(Path("cadence").rglob("*.py")):
         archive.write(module)

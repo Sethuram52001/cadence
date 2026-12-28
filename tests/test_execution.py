@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from cadence.execution import ExecutionEngine, Occurrence
+from cadence.execution import ExecutionEngine, HistoryUnavailable, Occurrence
 
 
 class History:
@@ -13,7 +13,7 @@ class History:
 
     def check(self):
         if not self.available:
-            raise ConnectionError("History unavailable")
+            raise HistoryUnavailable("History unavailable")
 
     def claim(self, run):
         self.check()

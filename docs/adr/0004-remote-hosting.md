@@ -1,6 +1,6 @@
 # 0004 — Use Google Cloud and Supabase for remote briefs
 
-Accepted for the MVP. Deployment and spending limits remain pending.
+Updated by [0005 — Local n8n](0005-local-n8n.md). Remote hosting is deferred.
 
 ## Context
 

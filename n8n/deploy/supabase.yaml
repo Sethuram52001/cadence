@@ -1,0 +1,45 @@
+# Dedicated live instance. The editor, workflow definitions and executions use Supabase.
+services:
+  n8n:
+    image: cadence-n8n-supabase:3.7.6
+    build:
+      context: .
+      dockerfile: Dockerfile.supabase
+    ports:
+      - "127.0.0.1:15680:5678"
+    environment:
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: ${CADENCE_POOLER:?}
+      DB_POSTGRESDB_PORT: "5432"
+      DB_POSTGRESDB_DATABASE: postgres
+      DB_POSTGRESDB_USER: n8n_app.${CADENCE_PROJECT:?}
+      DB_POSTGRESDB_PASSWORD_FILE: /run/secrets/app_password
+      DB_POSTGRESDB_SCHEMA: n8n
+      DB_POSTGRESDB_POOL_SIZE: "2"
+      DB_POSTGRESDB_SSL_ENABLED: "true"
+      DB_POSTGRESDB_SSL_REJECT_UNAUTHORIZED: "true"
+      NODE_EXTRA_CA_CERTS: /run/secrets/supabase_ca
+      N8N_ENCRYPTION_KEY_FILE: /run/secrets/editor_key
+      N8N_WEBHOOK_URL: http://127.0.0.1:15680/
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+      N8N_TEMPLATES_ENABLED: "false"
+      N8N_SECURE_COOKIE: "false"
+      EXECUTIONS_DATA_MAX_AGE: "168"
+    secrets: [app_password, editor_key, supabase_ca]
+    volumes:
+      - editor:/home/node/.n8n
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5678/healthz/readiness').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 3s
+      timeout: 3s
+      retries: 120
+secrets:
+  app_password:
+    file: ${CADENCE_N8N_HOME:?}/n8n_app
+  editor_key:
+    file: ${CADENCE_N8N_HOME:?}/editor_key
+  supabase_ca:
+    file: ${CADENCE_CA:?}
+volumes:
+  editor:

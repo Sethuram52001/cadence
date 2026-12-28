@@ -1,0 +1,11 @@
+# The provisioning migration owns schema creation. The pinned TypeORM driver
+# issues CREATE SCHEMA on every connection even when the schema already exists.
+FROM docker.n8n.io/n8nio/n8n:stable@sha256:159f0a34add1ebc16dfc788997f2c2d7efafc505527ce735564245520df7d7b4
+USER root
+RUN set -eu; \
+    set -- /usr/local/lib/node_modules/n8n/node_modules/.pnpm/@n8n+typeorm@*/node_modules/@n8n/typeorm/dist/driver/postgres/PostgresDriver.js; \
+    test "$#" -eq 1; \
+    test "$(grep -c 'CREATE SCHEMA IF NOT EXISTS' "$1")" -eq 1; \
+    sed -i '/CREATE SCHEMA IF NOT EXISTS/s/await this.executeQuery/if (schema !== "n8n") await this.executeQuery/' "$1"; \
+    grep -q 'if (schema !== "n8n") await this.executeQuery' "$1"
+USER node

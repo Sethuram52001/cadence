@@ -1,5 +1,38 @@
 # Prepare one Technology Brief article export
 
+## Collect publisher feeds
+
+Copy [the feed example](../examples/feeds.json) to `.cadence/feeds.json`.
+Replace the placeholder publisher name in both places and supply its
+direct public HTTPS feed URL. Only use trusted configuration. Keep
+credentials out of feed URLs and private settings out of Git.
+
+Run this command with the desired cutoff and a new output filename.
+It contacts the configured publishers and saves a local export without
+calling an AI provider or writing to Supabase.
+
+```sh
+python3 -m cadence.ingest .cadence/feeds.json \
+  --cutoff 2026-12-23T08:00:00+05:30 --output .cadence/2026-12-23.json
+```
+
+- RSS uses `pubDate` and `content:encoded`. Atom uses `published` and
+  inline text or HTML `content`. Only for a verified full-text source,
+  add `"full_text": "description"` for RSS or `"full_text": "summary"`
+  for Atom alongside its URL. Check the ending against the original.
+- Coverage counts reflect the preceding 48 elapsed hours, deduplication
+  and any supplied `previous` exclusions. The collector follows same-origin
+  Atom next links, including those in RSS. Each page has an 8 MiB limit,
+  a 15-second socket timeout and a maximum of 50 pages per source.
+  Redirects, missing publication times and missing eligible bodies stop
+  collection. Fix the source and use the command again.
+- A feed may silently truncate posts or omit older entries. The collector
+  cannot reconstruct missing history, verify completeness or scrape linked
+  pages. Use the manual process below for HTML listings and teaser feeds.
+  Never treat an unsupported publisher as an empty listing.
+
+## Prepare a manual export
+
 Start with a copy of the [example input](../examples/brief.json) under
 `.cadence/`. Keep the same export for both providers when comparing
 them. This is a manual, local capture of public articles. The importer

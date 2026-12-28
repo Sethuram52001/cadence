@@ -27,6 +27,10 @@ class Run:
     delivery_attempts: int = 0
 
 
+class HistoryUnavailable(ConnectionError):
+    pass
+
+
 class History(Protocol):
     """An authoritative store. Claim and compare-and-set must be atomic."""
 
@@ -53,7 +57,7 @@ class ExecutionEngine:
         self.generate = generate
         self.clock = clock
 
-    def accept_local(self, occurrence: Occurrence) -> Run | None:
+    def accept(self, occurrence: Occurrence) -> Run | None:
         now = self.clock()
         if occurrence.scheduled_at.utcoffset() is None or now.utcoffset() is None:
             raise ValueError("Execution times must include a time zone")
@@ -70,6 +74,8 @@ class ExecutionEngine:
         ready = replace(run, artifact=artifact, status="ready")
         self.history.update(run, ready)
         return ready
+
+    accept_local = accept  # Compatibility with the local execution prototype.
 
     def deliver(self, run_id: str, destination: Destination, *,
                 on_failure: Callable[[Run, Exception], None] | None = None) -> Run:

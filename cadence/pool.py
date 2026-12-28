@@ -1,7 +1,7 @@
 """Build a reproducible candidate set from local publisher listings."""
 
 import re
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from urllib.parse import unquote, urlsplit
 
@@ -77,10 +77,14 @@ def _items(listing):
         raise ValueError(f"{publisher}: missing listing page {len(seen) + 1}")
 
 
+def eligible(published, cutoff):
+    age = cutoff.astimezone(UTC) - published.astimezone(UTC)
+    return timedelta(0) <= age < timedelta(hours=48)
+
+
 def _candidates(listing, cutoff):
     for item, location in _items(listing):
-        age = cutoff - _instant(item, "published", location)
-        if age < timedelta(0) or age >= timedelta(hours=48):
+        if not eligible(_instant(item, "published", location), cutoff):
             continue
         url = _url(item, "url", location)
         canonical = _url(item, "canonical_url", location) if "canonical_url" in item else url
