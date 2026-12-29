@@ -11,7 +11,7 @@ import re
 import sys
 from typing import Protocol
 
-from .execution import ExecutionEngine, History, Occurrence, Run, UncertainDelivery
+from .execution import ExecutionEngine, History, Occurrence, RetryablePublication, Run, UncertainDelivery
 
 
 MAX_BRIEF_BYTES = 1_048_576
@@ -22,8 +22,10 @@ class PublicationHistory(History, Protocol):
 
 
 class BriefDestination:
-    def __init__(self, storage, day: date, content: bytes, confirmed_absent: bool):
+    def __init__(self, storage, day: date, content: bytes, confirmed_absent: bool, *,
+                 allow_retry: bool = False):
         self.confirmed_absent = confirmed_absent
+        self.allow_retry = allow_retry
         self.storage = storage
         self.path = f"cadence-briefs/daily/{day.isoformat()}.md"
         self.content = content
@@ -50,10 +52,25 @@ class BriefDestination:
             return "missing"
         return "unknown"
 
+    def lookup_after_rejection(self, key: str):
+        """Recheck the target before another create-only request."""
+        outcome = self.readback()
+        if outcome == "published":
+            return outcome
+        if self.allow_retry and outcome == "absent_or_denied":
+            return "missing"
+        return "unknown"
+
     def publish(self, key: str, artifact: str) -> None:
         status, _ = self.storage.request("POST", "/storage/v1/object/" + self.path, self.content)
-        if self.lookup(key) != "published":
-            raise UncertainDelivery(f"Upload returned HTTP {status} without matching readback")
+        outcome = self.readback()
+        if outcome == "published":
+            return
+        # A rate-limit rejection with no visible object permits one more
+        # create-only request. NoSuchKey alone can hide a denied read.
+        if self.allow_retry and status == 429 and outcome == "absent_or_denied":
+            raise RetryablePublication("Storage rejected the create with HTTP 429")
+        raise UncertainDelivery(f"Upload returned HTTP {status} without matching readback")
 
 
 def publish_brief(history: PublicationHistory, storage, day: date,

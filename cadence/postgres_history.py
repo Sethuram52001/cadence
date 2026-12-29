@@ -4,7 +4,7 @@ from contextlib import contextmanager
 
 import psycopg
 
-from .execution import HistoryUnavailable, PublicationInProgress, Run
+from .execution import DeliveryOrigin, HistoryUnavailable, PublicationInProgress, Run
 
 
 class PostgresHistory:
@@ -61,21 +61,46 @@ class PostgresHistory:
             raise KeyError("Unknown Cadence run")
         return Run(*row)
 
-    def update(self, previous: Run, run: Run) -> None:
+    @staticmethod
+    def _update(connection, previous: Run, run: Run) -> None:
         if (run.id, run.scheduled_at, run.started_at) != (previous.id, previous.scheduled_at,
                                                          previous.started_at):
             raise ValueError("Run identity and times cannot change")
+        result = connection.execute(
+            """UPDATE cadence.execution_runs
+               SET artifact = %s, status = %s, delivery_attempts = %s
+               WHERE id = %s AND artifact IS NOT DISTINCT FROM %s
+                 AND status = %s AND delivery_attempts = %s""",
+            (run.artifact, run.status, run.delivery_attempts, run.id, previous.artifact,
+             previous.status, previous.delivery_attempts),
+        )
+        if result.rowcount != 1:
+            raise RuntimeError("Run changed before the update")
+
+    def update(self, previous: Run, run: Run) -> None:
         with self._connect() as connection:
-            result = connection.execute(
-                """UPDATE cadence.execution_runs
-                   SET artifact = %s, status = %s, delivery_attempts = %s
-                   WHERE id = %s AND artifact IS NOT DISTINCT FROM %s
-                     AND status = %s AND delivery_attempts = %s""",
-                (run.artifact, run.status, run.delivery_attempts, run.id, previous.artifact,
-                 previous.status, previous.delivery_attempts),
+            self._update(connection, previous, run)
+
+    def begin_delivery(self, previous: Run, pending: Run, origin: DeliveryOrigin) -> None:
+        if (origin not in {"initial", "automatic", "manual"} or pending.status != "publishing"
+                or pending.delivery_attempts != previous.delivery_attempts + 1):
+            raise ValueError("Invalid publication attempt")
+        with self._connect() as connection:
+            self._update(connection, previous, pending)
+            connection.execute(
+                """INSERT INTO cadence.publication_attempts (run_id, attempt, origin)
+                   VALUES (%s, %s, %s)""",
+                (pending.id, pending.delivery_attempts, origin),
             )
-            if result.rowcount != 1:
-                raise RuntimeError("Run changed before the update")
+
+    def record_partial_success(self, previous: Run, partial: Run) -> None:
+        with self._connect() as connection:
+            self._update(connection, previous, partial)
+            connection.execute(
+                """INSERT INTO cadence.publication_partial_successes (run_id, delivery_attempts)
+                   VALUES (%s, %s)""",
+                (partial.id, partial.delivery_attempts),
+            )
 
     def record_publication_failure(self, run_id: str, attempt: int, reason: str) -> None:
         with self._connect() as connection:
