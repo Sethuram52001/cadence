@@ -9,15 +9,24 @@ from hashlib import sha256
 
 from . import batching
 from .brief import BriefRequest, BriefResponse, SCHEMA, render, validate
-from .guardrails import check_input, decode_document, run_step, size
+from .guardrails import ProviderUnavailable, check_input, decode_document, run_step, size
 
 
 class Submission:
-    def __init__(self, frozen, attempt, schema):
+    def __init__(self, frozen, attempt, schema, deadline=None):
         self.schema = schema
         self.frozen = frozen
         self.attempt = attempt
         self.step = attempt["step"]
+        self.deadline = deadline
+
+    def timeout(self, default):
+        if self.deadline is None:
+            return default
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise ProviderUnavailable("Generation time limit reached")
+        return min(default, remaining)
 
     def confirm_model(self, model):
         if model != self.attempt["requested_model"]:
@@ -54,15 +63,15 @@ def _mac_pressure_level():
     return "unknown"
 
 
-def _call(provider, generate, frozen, attempt):
+def _call(provider, generate, frozen, attempt, deadline):
     request = deepcopy(frozen)
-    audit = Submission(frozen, attempt, SCHEMA)
+    audit = Submission(frozen, attempt, SCHEMA, deadline)
     pressure = {"before": _mac_pressure_level()}
     started = time.monotonic()
     try:
         response = generate(provider, request, audit)
     except TimeoutError:
-        raise ValueError("Provider timed out") from None
+        raise ProviderUnavailable("Provider timed out") from None
     finally:
         attempt["elapsed_seconds"] = time.monotonic() - started
         pressure["after"] = _mac_pressure_level()
@@ -102,7 +111,7 @@ def _total_usage(calls):
     return usage or "unknown"
 
 
-def evaluate(provider, generate, frozen, attempt, prepared, retries, budget):
+def evaluate(provider, generate, frozen, attempt, prepared, retries, budget, *, deadline=None):
     limit, plan = prepared
     calls = attempt["calls"] = []
 
@@ -111,7 +120,7 @@ def evaluate(provider, generate, frozen, attempt, prepared, retries, budget):
 
         def send(message, call):
             call["step"] = step
-            return _call(provider, generate, message, call)
+            return _call(provider, generate, message, call, deadline)
 
         def check_stories(response):
             return validate(response, payload["articles"], payload["count"],

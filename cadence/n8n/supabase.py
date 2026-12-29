@@ -16,12 +16,14 @@ import psycopg
 from psycopg import sql
 
 from cadence.notes import SupabaseStorage
+from .notifications import local_reporter
 from .worker import run
 
 ROOT = Path(__file__).resolve().parents[2]
 STACK = ROOT / 'n8n'
 HOME = ROOT / '.cadence/n8n-supabase'
 MIGRATION = ROOT / 'migrations/003_n8n_queue.sql'
+EXTENDED_GENERATION_MARKER = 'generation-wait-1800'
 
 
 def private_value(name):
@@ -81,11 +83,13 @@ def deploy(project, settings, *, update_schedule=False):
     if update_schedule:
         compose('stop','n8n')
         try:
-            cli('import:workflow','--input=/tmp/parent.json',
-                mounts=('-v', f'{HOME}/scheduled/main.json:/tmp/parent.json:ro'))
-            cli('publish:workflow','--id=cadenceLiveMain')
+            for filename, workflow_id in (('step.json', 'cadenceLiveStep'), ('main.json', 'cadenceLiveMain')):
+                cli('import:workflow', f'--input=/tmp/{filename}',
+                    mounts=('-v', f'{HOME}/scheduled/{filename}:/tmp/{filename}:ro'))
+                cli('publish:workflow', f'--id={workflow_id}')
         finally:
             compose('up','-d','--wait')
+        (HOME / EXTENDED_GENERATION_MARKER).touch()
         return
     if (HOME / 'deployed').exists():
         compose('up','-d','--wait')
@@ -107,6 +111,7 @@ def deploy(project, settings, *, update_schedule=False):
         cli('publish:workflow','--id='+name)
     compose('up','-d','--wait')
     (HOME / 'deployed').touch()
+    (HOME / EXTENDED_GENERATION_MARKER).touch()
 
 
 
@@ -212,7 +217,9 @@ def main(admin, worker, key, publisher, *, resume_id=None, scheduled=None, catch
                 return
             result = run(config, HOME / 'results', worker_dsn(params, worker), storage,
                          resume_id=resume_id, scheduled=scheduled, catch_up=catch_up,
-                         child_terminated=child_terminated if retry_unclaimed else None)
+                         child_terminated=child_terminated if retry_unclaimed else None,
+                         report_alert=local_reporter(HOME),
+                         extended_generation=(HOME / EXTENDED_GENERATION_MARKER).is_file())
             print('Local brief:',result)
             if retry_unclaimed:
                 print('Storage verified. Use the n8n request ID above to inspect the replacement execution.')

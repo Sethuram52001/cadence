@@ -5,12 +5,10 @@ import json
 import sys
 
 from .callbacks import callback_execution_id
-from .worker import PORT
-
-from .worker import WORKFLOW_WAIT
+from .worker import GENERATION_WAIT, PORT, WORKFLOW_WAIT
 
 
-def inspect_run(queue, run_id, *, now, output):
+def inspect_run(queue, run_id, *, now, output, extended_generation=False):
     rows = queue.execute(
         """SELECT s.step, s.attempt, s.status, s.acknowledged, s.enqueued_at,
                   s.artifact IS NOT NULL, s.callback, r.id, r.status
@@ -46,7 +44,8 @@ def inspect_run(queue, run_id, *, now, output):
                 print("  n8n already enqueued the next step.", file=output)
             else:
                 print("  Review before attempting recovery.", file=output)
-        if now - enqueued >= WORKFLOW_WAIT:
+        wait = GENERATION_WAIT if extended_generation and step == "generate" else WORKFLOW_WAIT
+        if now - enqueued >= wait:
             if status == "running":
                 print("  Past the workflow wait window. The worker may still be active."
                       " Check its log before recovery.", file=output)
@@ -61,13 +60,16 @@ def main(argv=None):
     parser.add_argument("run_id", help="n8n request ID from the worker log")
     args = parser.parse_args(argv)
     from .keychain import credentials
-    from .supabase import HOME, open_worker_db
+    from .supabase import EXTENDED_GENERATION_MARKER, HOME, open_worker_db
 
     try:
         params = json.loads((HOME / "connection.json").read_text())
         worker, _, _ = credentials(params["project"])
         with open_worker_db(params, worker) as queue:
-            found = inspect_run(queue, args.run_id, now=datetime.now(UTC), output=sys.stdout)
+            found = inspect_run(
+                queue, args.run_id, now=datetime.now(UTC), output=sys.stdout,
+                extended_generation=(HOME / EXTENDED_GENERATION_MARKER).is_file(),
+            )
     except (Exception, SystemExit) as error:
         print(f"Queue inspection unavailable ({type(error).__name__})."
               " Check the Supabase connection and Keychain setup.", file=sys.stderr)

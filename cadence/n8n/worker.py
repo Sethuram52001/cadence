@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, time as midnight
 from pathlib import Path
@@ -21,12 +22,17 @@ from cadence.pool import _article_id, freeze
 from cadence.artifacts import BriefArtifacts
 from .callbacks import notify
 from .drafts import read_draft, save_receipt
+from .notifications import FailureEvent, Outcome, Receipt
 
 
 ZONE = ZoneInfo("Asia/Kolkata")
 PORT = 15680
 # Must match the live action wait in n8n/workflows.ts.
 WORKFLOW_WAIT = timedelta(seconds=600)
+GENERATION_WAIT = timedelta(seconds=1800)
+PRIMARY_GENERATION_BUDGET = 240
+STANDARD_GENERATION_BUDGET = 480
+LOCAL_FALLBACK_GENERATION_BUDGET = 1500
 
 
 def _trigger(run_id):
@@ -109,27 +115,42 @@ def _snapshot(config, cutoff, target):
         json.dump(export, output)
 
 
-def run(config_path: Path, work: Path, dsn: str, storage: SupabaseStorage, *,
-        resume_id: str | None = None, scheduled: Occurrence | None = None,
-        catch_up=False, child_terminated=None) -> Path:
-    """Run a single live daily brief. Return the local draft after verified delivery."""
+@contextmanager
+def worker_lock(work: Path):
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (work / ".worker.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError("Another Cadence worker is active. Wait before retrying.") from None
+        yield
+
+
+def run(config_path: Path, work: Path, dsn: str, storage: SupabaseStorage, *,
+        resume_id: str | None = None, scheduled: Occurrence | None = None,
+        catch_up=False, child_terminated=None, report_alert=None, extended_generation=False) -> Path:
+    """Run a single live daily brief. Return the local draft after verified delivery."""
+    with worker_lock(work):
         return _run(config_path, work, dsn, storage, resume_id=resume_id, scheduled=scheduled,
-                    catch_up=catch_up, child_terminated=child_terminated)
+                    catch_up=catch_up, child_terminated=child_terminated, report_alert=report_alert,
+                    extended_generation=extended_generation)
 
 
-def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, child_terminated):
+def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, child_terminated,
+         report_alert, extended_generation):
     os.environ.setdefault("CADENCE_CODEX_HOME", str(Path.home() / ".codex"))
     if not shutil.which("codex") or not (Path(os.environ["CADENCE_CODEX_HOME"]) / "auth.json").is_file():
         raise RuntimeError("Check the local Codex login")
     config = decode_document(config_path.read_text(encoding="utf-8"))
     config["providers"] = [{"kind": "codex", "model": "gpt-6-luna", "authorized": True}]
-    config["workflow"]["corrective_retries"] = 0
+    config["workflow"].setdefault("corrective_retries", 0)
+    reserve = config.get("fallback_provider")
+    long_local_fallback = extended_generation and isinstance(reserve, dict) and reserve.get("kind") == "ollama"
+    generation_budget = None
+    if long_local_fallback:
+        generation_budget = LOCAL_FALLBACK_GENERATION_BUDGET
+    elif reserve is not None:
+        generation_budget = STANDARD_GENERATION_BUDGET
     workflow = config["workflow"]["id"]
     day = datetime.now(ZONE).date()
     occurrence = scheduled or Occurrence(workflow, datetime.combine(day, midnight.min, ZONE))
@@ -189,6 +210,17 @@ def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, chi
     def record_failure(pending, error):
         history.record_publication_failure(pending.id, pending.delivery_attempts, type(error).__name__)
 
+    def alert(step, outcome):
+        if report_alert is None:
+            return
+        try:
+            receipt = report_alert(FailureEvent(workflow, occurrence.id, step, outcome))
+        except Exception as error:
+            print(f"Failure alert unavailable ({type(error).__name__})", flush=True)
+        else:
+            if receipt == Receipt.UNCERTAIN:
+                print("Failure alert delivery unconfirmed. Inspect Notification Center.", flush=True)
+
     with psycopg.connect(dsn, autocommit=True, prepare_threshold=None) as queue:
         print(f"Starting {occurrence.id} | n8n request {run_id} | gpt-6-luna", flush=True)
         actions = ("ingest", "generate", "publish")
@@ -202,7 +234,8 @@ def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, chi
                 raise SystemExit("Queue changed. Inspect the execution before continuing.")
             saved = decode_document(source.read_text())
             if (saved["providers"] != config["providers"] or saved["workflow"]["id"] != workflow
-                    or saved["workflow"].get("corrective_retries") != 0
+                    or saved.get("fallback_provider") != config.get("fallback_provider")
+                    or saved["workflow"].get("corrective_retries") != config["workflow"]["corrective_retries"]
                     or datetime.fromisoformat(saved["cutoff"]) != existing.started_at):
                 raise SystemExit("Saved input does not match the original run.")
             claimed = existing
@@ -229,10 +262,19 @@ def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, chi
             pending_request.write_text(run_id + "\n")
             pending_request.replace(recovery_request)
         if trigger:
-            _trigger(run_id)
+            try:
+                _trigger(run_id)
+            except Exception:
+                alert("trigger", Outcome.INTERVENTION_REQUIRED)
+                raise
         for expected in actions:
-            request, step, attempt, scenario, callback, prior = _claim(queue, run_id)
+            try:
+                request, step, attempt, scenario, callback, prior = _claim(queue, run_id)
+            except Exception:
+                alert(expected, Outcome.INTERVENTION_REQUIRED)
+                raise
             key = request, step, attempt
+            delivery_started = False
             try:
                 if (request, step, attempt, scenario, prior) != (run_id, expected, 1, "live", reference):
                     raise ValueError("Unexpected action identity or prior artifact")
@@ -257,7 +299,11 @@ def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, chi
                     if history.read(occurrence.id) != claimed:
                         raise RuntimeError("History changed before generation")
                     cutoff = occurrence.scheduled_at if scheduled else claimed.started_at
-                    reference = files.generate(occurrence.id, cutoff=cutoff)
+                    # Leave room in the n8n wait for receipt writes and the callback.
+                    reference = files.generate(
+                        occurrence.id, cutoff=cutoff, time_limit=generation_budget,
+                        primary_time_limit=PRIMARY_GENERATION_BUDGET if long_local_fallback else None,
+                    )
                     draft = Path(reference)
                     save_receipt(draft)
                     history.update(claimed, replace(claimed, status="ready", artifact=reference))
@@ -268,16 +314,27 @@ def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, chi
                             raise ValueError("Saved brief has no integrity receipt")
                         destination = BriefDestination(storage, day, content, confirmed_absent=False)
                         engine = ExecutionEngine(history, files.generate, clock=lambda: datetime.now(UTC))
+                        delivery_started = True
                         published = engine.deliver(occurrence.id, destination, on_failure=record_failure)
                         if published.status != "published" or history.read(occurrence.id) != published:
                             raise RuntimeError("Unexpected publication history")
             except Exception as error:
                 print(f"Stopped at {step} ({type(error).__name__})", flush=True)
-                if claimed and step != "publish" and history.read(occurrence.id) == claimed:
-                    history.update(claimed, replace(claimed, status="generation_failed"))
-                failure = "contract" if isinstance(error, ValueError) else "failed"
-                finish_action(queue, key, callback, failure, None)
+                outcome = Outcome.INTERVENTION_REQUIRED
+                if expected == "publish":
+                    outcome = Outcome.DELIVERY_UNCERTAIN if delivery_started else Outcome.PARTIAL_SUCCESS
+                try:
+                    if claimed and step != "publish" and history.read(occurrence.id) == claimed:
+                        history.update(claimed, replace(claimed, status="generation_failed"))
+                    failure = "contract" if isinstance(error, ValueError) else "failed"
+                    finish_action(queue, key, callback, failure, None)
+                finally:
+                    alert(expected, outcome)
                 raise RuntimeError(f"Check n8n and history for {occurrence.id}") from None
-            finish_action(queue, key, callback, "succeeded", reference)
+            try:
+                finish_action(queue, key, callback, "succeeded", reference)
+            except Exception:
+                alert(expected, Outcome.INTERVENTION_REQUIRED)
+                raise
     print(f"PASS | {occurrence.id} | published once | exact Storage readback", flush=True)
     return draft

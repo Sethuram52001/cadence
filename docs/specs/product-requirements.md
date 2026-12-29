@@ -53,12 +53,10 @@ cannot expand a workflow's permissions.
 
 ## Scheduled work
 
-The [local daemon](../unattended.md) runs the worker for n8n. The following
-manual controls are release requirements. For a manual
-request, the CLI tries once to start an enabled but stopped daemon, waits
-briefly for readiness and submits the request once. If startup fails,
-explain how to recover. Leave an explicitly disabled daemon stopped.
-Closing the terminal after acceptance leaves the run active.
+The [local daemon](../unattended.md) runs the scheduled worker for n8n.
+Use the existing manual CLI and n8n workflow for on-demand runs. Dedicated
+Run Now and Run Early controls, including automatic daemon startup for a
+manual request, are deferred.
 
 The daily brief runs at 08:00 Asia/Kolkata. On-time execution requires
 a logged-in, awake Mac with network, Keychain and Supabase access. On
@@ -72,17 +70,8 @@ scheduled runs. Execution duration excludes any delay before work starts.
 For example, a workflow scheduled for 8 AM that starts at noon and finishes
 at 12:01 PM has a four-hour start delay and a one-minute execution duration.
 
-Each scheduled occurrence has at most one run. **Run early** is available
-only for local schedules in the MVP. It links a manual run to the selected
-occurrence when execution starts, even if the run later fails. **Run now**
-is independent and leaves the schedule intact.
-
-For an 8 AM local schedule, these actions have different effects.
-
-| User action at 7:55 AM | If delivery is awaiting a retry at 8 AM |
-| --- | --- |
-| Run now | The 8 AM occurrence starts its own run. The independent run keeps its own retry history. |
-| Run today's 8 AM occurrence early | The retry belongs to the existing run. Cadence starts no second run at 8 AM. |
+Each scheduled occurrence has at most one run. An independent manual run
+leaves the schedule intact.
 
 When the database is available, history retains a missed scheduled occurrence
 with its scheduled time and the reason when known. For example, a reminder
@@ -95,12 +84,12 @@ The MVP requires one external provider for manual and locally scheduled
 briefs. The initial daily choice is [GPT-6 Luna via Codex CLI](../adr/0003-model-selection.md).
 Running the CLI locally still requires permission to send inputs externally.
 
-AI steps inherit the workflow's default model. A step can override its
-model and optionally name one fallback. Removing an override restores
-inheritance. Fallback is off by default. After safe retries, use the
-configured fallback only if available and authorized for those inputs.
-Otherwise stop the step and report the failure. The workflow default
-never acts as an implicit fallback. Record the model used for each attempt.
+The Technology Brief generation step can use one explicitly authorized
+fallback provider when its primary generation transport is unavailable.
+Fallback is off by default. Use the same frozen inputs and remaining call
+budget, and record the requested model and any model confirmed by the
+provider for each attempt. Per-step model overrides for other workflows
+remain outside this implementation.
 
 Users grant, change or revoke permission to share sensitive inputs when
 defining or editing a workflow. Runs follow those settings without
@@ -175,8 +164,6 @@ plus a separate authorized end-to-end trial. A week of daily use is optional.
 | Check | Expected result |
 | --- | --- |
 | Run the brief manually from the CLI | Terminal and file output reflect the same brief. An independent run leaves the schedule intact. |
-| Request a run with the enabled daemon stopped, then close the terminal after acceptance | The CLI starts the daemon once. The accepted run finishes once. |
-| Request a run with the daemon explicitly disabled | The daemon stays stopped and the CLI explains how to enable it. |
 | Advance a controlled clock past a scheduled time with the Mac off | Wake the Mac later that day. Today's brief runs and publishes once, with scheduled and actual start times in persisted history. Inspect the execution in n8n. Earlier days are skipped. |
 | Simulate an unreachable database before manual or locally scheduled execution | The request fails before any model call or delivery. Restoring connectivity alone starts no work. |
 | Simulate a database outage after a delivery succeeds | The runner reports the failure and stops. The successful delivery is never repeated. |

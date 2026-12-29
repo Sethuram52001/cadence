@@ -5,7 +5,7 @@ import json
 import os
 from urllib.parse import urlsplit
 
-from .guardrails import decode_document
+from .guardrails import ProviderUnavailable, decode_document
 
 
 def generate(provider, request, audit):
@@ -27,11 +27,13 @@ def generate(provider, request, audit):
     if provider.get("structured_output", "native") == "native":
         payload["response_format"] = {"type": "json_schema", "json_schema": {
             "name": "cadence", "strict": True, "schema": audit.schema}}
-    connection = http.client.HTTPSConnection(endpoint.hostname, endpoint.port, timeout=180)
+    connection = http.client.HTTPSConnection(endpoint.hostname, endpoint.port, timeout=audit.timeout(180))
     try:
         connection.request("POST", endpoint.path, json.dumps(payload).encode(), headers)
         response = connection.getresponse()
         if response.status != 200:
+            if response.status == 429 or 500 <= response.status < 600:
+                raise ProviderUnavailable(f"Chat Completions HTTP {response.status}")
             raise ValueError(f"Chat Completions HTTP {response.status}")
         limit = 2_097_152
         raw = response.read(limit + 1)
@@ -40,8 +42,10 @@ def generate(provider, request, audit):
         result = decode_document(raw)
     except TimeoutError:
         raise
-    except (http.client.HTTPException, OSError, UnicodeError):
-        raise ValueError("Chat Completions transport failed") from None
+    except (http.client.HTTPException, OSError):
+        raise ProviderUnavailable("Chat Completions transport failed") from None
+    except UnicodeError:
+        raise ValueError("Invalid Chat Completions encoding") from None
     finally:
         connection.close()
     if not isinstance(result, dict) or "error" in result:

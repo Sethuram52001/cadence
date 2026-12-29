@@ -38,3 +38,20 @@ test('scheduled, wake and manual inputs preserve the correct run identities', ()
   assert.equal(identify({body: {run_id: manual}}), manual);
   assert.throws(() => identify({body: {run_id: 'daily-2026-12-28'}}));
 });
+
+test('only live generation receives the extended callback wait', () => {
+  for (const mode of ['scheduled', 'live']) {
+    const [, child] = definitions(mode);
+    const waits = child.nodes.filter(n => n.parameters.resume === 'webhook');
+    for (const wait of waits) {
+      const expression = wait.parameters.resumeAmount;
+      const evaluate = new Function('$', 'return ' + expression.slice(3, -2));
+      const timeout = step => evaluate(() => ({ first: () => ({ json: { step } }) }));
+      assert.equal(timeout('generate'), 1800);
+      assert.equal(timeout('ingest'), 600);
+      assert.equal(timeout('publish'), 600);
+    }
+  }
+  const [, sandbox] = definitions('sandbox', 12);
+  assert.equal(sandbox.nodes.find(n => n.parameters.resume === 'webhook').parameters.resumeAmount, 12);
+});

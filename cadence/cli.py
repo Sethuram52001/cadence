@@ -3,13 +3,14 @@
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 from . import codex, compatible, fake, ollama
 from .batching import minimum_calls
 from .brief import make_request
 from .evaluation import evaluate, prepare
-from .guardrails import CallBudget, Policy, Provider, check_input, decode_document
+from .guardrails import CallBudget, Policy, Provider, ProviderUnavailable, check_input, decode_document
 from .pool import freeze
 
 PROVIDERS = {"fake": fake.generate, "ollama": ollama.generate, "codex": codex.generate,
@@ -33,11 +34,12 @@ def main(argv=None, *, adapters=None):
         return 1
 
 
-def run(data, output, adapters, *, emit_brief=True):
+def run(data, output, adapters, *, emit_brief=True, time_limit=None, primary_time_limit=None):
     output.mkdir(parents=True, exist_ok=True)
     review = {"attempts": [], "status": "ready for review", "recommendation": ""}
     try:
-        compare(data, output, adapters, review, emit_brief=emit_brief)
+        compare(data, output, adapters, review, emit_brief=emit_brief, time_limit=time_limit,
+                primary_time_limit=primary_time_limit)
     except (OSError, ValueError) as error:
         review.update(status="inconclusive", reason=str(error))
         print(f"inconclusive: {error}", file=sys.stderr)
@@ -45,11 +47,15 @@ def run(data, output, adapters, *, emit_brief=True):
     return int(review["status"] == "inconclusive")
 
 
-def compare(data, output, adapters, review, *, emit_brief=True):
+def compare(data, output, adapters, review, *, emit_brief=True, time_limit=None, primary_time_limit=None):
+    deadline = None if time_limit is None else time.monotonic() + time_limit
     articles, coverage = freeze(data)
     review.update(cutoff=data["cutoff"], coverage=coverage)
     print(json.dumps({"coverage": coverage}), file=sys.stderr)
     providers, request = settings(data, adapters, articles)
+    fallback = data.get("fallback_provider")
+    if fallback is not None and len(providers) != 1:
+        raise ValueError("A fallback requires exactly one primary provider")
     review["sources"] = {
         a["id"]: {"title": a["title"], "url": a["url"]} for a in articles
     }
@@ -57,19 +63,26 @@ def compare(data, output, adapters, review, *, emit_brief=True):
     policy = check_input(Policy, {k: workflow[k] for k in Policy.model_fields if k in workflow})
     budget = CallBudget(policy)
     retries = policy.corrective_retries
-    for provider in providers:
+
+    def plan_provider(provider):
         if adapters[provider["kind"]] is codex.generate:
             provider["structured_output"] = codex.output_mode(provider.get("structured_output"))
-    plans = [prepare(provider, request, retries) for provider in providers]
+        return prepare(provider, request, retries)
+
+    plans = [plan_provider(provider) for provider in providers]
     budget.require(sum(minimum_calls(steps) for _, steps in plans))
     attempts = review["attempts"]
-    for index, (provider, plan) in enumerate(zip(providers, plans), 1):
+
+    def generate_brief(provider, plan, index, deadline, role):
         kind = provider["kind"]
         attempt = {"kind": kind, "requested_model": provider["model"],
                    "model": "unknown", "usage": "unknown"}
+        if fallback is not None:
+            attempt["role"] = role
         attempts.append(attempt)
         try:
-            brief = evaluate(provider, adapters[kind], request, attempt, plan, retries, budget)
+            brief = evaluate(provider, adapters[kind], request, attempt, plan, retries, budget,
+                             deadline=deadline)
             filename = f"{kind}.md" if len(providers) == 1 else f"{index}-{kind}.md"
             (output / filename).write_bytes(brief.encode())
             if emit_brief:
@@ -78,7 +91,21 @@ def compare(data, output, adapters, review, *, emit_brief=True):
                            selection_notes="", fact_checks="", link_checks="", useful=None)
         except (ValueError, OSError) as error:
             attempt["error"] = str(error)
+            return error
 
+    primary_deadline = deadline
+    if deadline is not None and fallback is not None:
+        primary_deadline -= time_limit - (primary_time_limit or time_limit / 2)
+    for index, (provider, plan) in enumerate(zip(providers, plans), 1):
+        error = generate_brief(provider, plan, index, primary_deadline, "primary")
+        if fallback is not None and isinstance(error, ProviderUnavailable):
+            reserve = provider_settings(fallback, adapters)
+            if (reserve["kind"], reserve["model"]) == (provider["kind"], provider["model"]):
+                raise ValueError("The fallback must differ from the primary model")
+            plan = plan_provider(reserve)
+            budget.require(minimum_calls(plan[1]))
+            if generate_brief(reserve, plan, index, deadline, "fallback") is None:
+                return
     summarize(review)
 
 
@@ -86,18 +113,7 @@ def settings(data, adapters, articles):
     providers = data.get("providers")
     if not isinstance(providers, list) or len(providers) not in (1, 2):
         raise ValueError("Choose one or two providers")
-    validated = []
-    for provider in providers:
-        if not isinstance(provider, dict) or provider.get("authorized") is not True:
-            raise ValueError("Missing permission for all model inputs")
-        kind = provider.get("kind")
-        if not isinstance(kind, str) or kind not in adapters:
-            raise ValueError("Unknown provider")
-        options = check_input(SETTINGS.get(kind, Provider), provider, label="provider")
-        model = options.model
-        if not model.strip() or not model.isprintable() or model.startswith("-"):
-            raise ValueError("Invalid provider model")
-        validated.append(dict(provider, max_input_bytes=options.prompt_limit))
+    validated = [provider_settings(provider, adapters) for provider in providers]
     shared = data.get("shared", {})
     if not isinstance(shared, dict):
         raise ValueError("Invalid shared settings")
@@ -108,6 +124,19 @@ def settings(data, adapters, articles):
     if len(providers) == 2 and len(articles) <= max(5, count):
         raise ValueError("Comparison requires more eligible articles than the selection count")
     return validated, request
+
+
+def provider_settings(provider, adapters):
+    if not isinstance(provider, dict) or provider.get("authorized") is not True:
+        raise ValueError("Missing permission for all model inputs")
+    kind = provider.get("kind")
+    if not isinstance(kind, str) or kind not in adapters:
+        raise ValueError("Unknown provider")
+    options = check_input(SETTINGS.get(kind, Provider), provider, label="provider")
+    model = options.model
+    if not model.strip() or not model.isprintable() or model.startswith("-"):
+        raise ValueError("Invalid provider model")
+    return dict(provider, max_input_bytes=options.prompt_limit)
 
 
 def summarize(review):

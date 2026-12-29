@@ -104,3 +104,16 @@ class InspectRunTests(unittest.TestCase):
         self.assertIn("generate attempt 1: running", output.getvalue())
         self.assertNotIn("Past the workflow wait window", output.getvalue())
         self.assertNotIn("orphaned", output.getvalue())
+
+    def test_extended_generation_wait_does_not_flag_an_active_local_fallback(self):
+        from cadence.n8n.inspect_run import inspect_run
+
+        now = datetime(2026, 12, 28, 3, tzinfo=UTC)
+        queue = Mock()
+        queue.execute.return_value.fetchall.return_value = [
+            ("generate", 1, "running", None, now - timedelta(minutes=20),
+             False, None, None, None),
+        ]
+        output = io.StringIO()
+        inspect_run(queue, "daily-2026-12-28", now=now, output=output, extended_generation=True)
+        self.assertNotIn("Past the workflow wait window", output.getvalue())

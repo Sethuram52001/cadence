@@ -87,3 +87,21 @@ class FailureNotificationsTests(unittest.TestCase):
         self.assertEqual(report_failure(event, receipts, send), Receipt.SENT)
         self.assertEqual(overlapping_receipts, [Receipt.UNCERTAIN])
         self.assertEqual(overlapping_messages, [])
+
+
+class LocalNotificationTests(unittest.TestCase):
+    def test_opt_in_alert_is_sent_once_across_reporter_instances(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from cadence.n8n.notifications import local_reporter
+
+        event = FailureEvent("Technology Brief", "daily-2026-12-28", "generate",
+                             Outcome.RETRIES_EXHAUSTED)
+        messages = []
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            self.assertIsNone(local_reporter(home, send=messages.append))
+            (home / "notifications.enabled").touch()
+            self.assertEqual(local_reporter(home, send=messages.append)(event), Receipt.SENT)
+            self.assertEqual(local_reporter(home, send=messages.append)(event), Receipt.SENT)
+        self.assertEqual(len(messages), 1)
