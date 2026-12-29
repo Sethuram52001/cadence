@@ -63,5 +63,10 @@ Cadence checks the setting against the model's advertised limit.
 It relies on the server to enforce the actual token limit. Confirm
 support for both flags before any live trial. An oversized request or
 an incomplete generation fails the comparison.
+
+Use `num_predict` to override an installed model's output token limit.
+Cadence accepts up to half of `num_ctx` for this override. A longer timeout
+gives generation more time, while a larger output budget helps models
+that stop at their token limit before completing the JSON response.
 Keep the complete pool for a repeat. Inspect the reported token counts,
 time and memory pressure separately during the live trial.

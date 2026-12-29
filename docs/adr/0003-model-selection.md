@@ -22,6 +22,11 @@ Fallback is disabled by default. Check permissions for the recipient and
 inputs before each attempt. Switching from a local model to a cloud model
 requires prior authorization. Record which model executed each attempt.
 
+The Technology Brief implements this at the generation step. Its
+configured fallback starts from the frozen article snapshot if the
+primary generation transport is unavailable. See the
+[operator guide](../unattended.md#configure-a-fallback-model).
+
 ## Alternatives and tradeoffs
 
 Using a single SDK throughout would simplify early development but tie

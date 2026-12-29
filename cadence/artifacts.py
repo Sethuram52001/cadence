@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from hashlib import sha256
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -30,11 +31,14 @@ class BriefArtifacts:
     def _publication(self, key: str) -> Path:
         return self.root / "published" / _brief_filename(key)
 
-    def generate(self, run_id: str, *, cutoff: datetime | None = None) -> str:
+    def generate(self, run_id: str, *, cutoff: datetime | None = None, time_limit=None,
+                 primary_time_limit=None) -> str:
         data = decode_document(self.source.read_text(encoding="utf-8"))
-        return self.generate_export(run_id, data, cutoff=cutoff)
+        return self.generate_export(run_id, data, cutoff=cutoff, time_limit=time_limit,
+                                    primary_time_limit=primary_time_limit)
 
-    def generate_export(self, run_id: str, data: dict, *, cutoff: datetime | None = None) -> str:
+    def generate_export(self, run_id: str, data: dict, *, cutoff: datetime | None = None,
+                        time_limit=None, primary_time_limit=None) -> str:
         if (not isinstance(data, dict)
                 or not isinstance(data.get("workflow"), dict)
                 or data["workflow"].get("id") != self.workflow_id):
@@ -51,7 +55,23 @@ class BriefArtifacts:
         artifact.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         with TemporaryDirectory(dir=artifact.parent) as output:
             work = Path(output)
-            if cli.run(data, work, cli.PROVIDERS, emit_brief=False):
+            result = cli.run(data, work, cli.PROVIDERS, emit_brief=False, time_limit=time_limit,
+                             primary_time_limit=primary_time_limit)
+            if data.get("fallback_provider") is not None:
+                review = json.loads((work / "review.json").read_text(encoding="utf-8"))
+                attempts = []
+                for attempt in review["attempts"]:
+                    calls = [
+                        {key: call[key] for key in ("step", "number", "requested_model", "model")}
+                        for call in attempt.get("calls", [])
+                    ]
+                    attempts.append({"role": attempt["role"], "kind": attempt["kind"],
+                                     "model": attempt["requested_model"], "calls": calls,
+                                     "succeeded": "file" in attempt})
+                artifact.with_suffix(".models.json").write_text(
+                    json.dumps(attempts, indent=2) + "\n", encoding="utf-8",
+                )
+            if result:
                 raise ValueError("Technology Brief generation failed")
             brief, = work.glob("*.md")
             artifact.hardlink_to(brief)

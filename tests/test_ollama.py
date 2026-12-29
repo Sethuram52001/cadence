@@ -224,3 +224,9 @@ class OllamaTest(CliTest):
         code, out, err = self.run_cli(self.data)
         self.assertEqual(code, 0, err)
         self.assertEqual(out.count("### ["), 5)
+
+    def test_explicit_output_budget_overrides_model_default(self):
+        self.data["providers"][0].update(num_ctx=16384, num_predict=4096)
+        code, _, err = self.run_cli(self.data)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.sent[-1][2]["options"]["num_predict"], 4096)

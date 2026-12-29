@@ -52,6 +52,10 @@ class RuleViolation(ValueError):
         super().__init__(f"{field}: {expected}")
 
 
+class ProviderUnavailable(ValueError):
+    """A generation transport could not complete the request."""
+
+
 def check_input(contract, payload, *, label="request"):
     try:
         return contract.model_validate(payload)

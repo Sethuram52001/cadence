@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
-from .guardrails import decode_document
+from .guardrails import ProviderUnavailable, decode_document
 
 
 # A requested feature override can be ignored. Check the effective state too.
@@ -63,7 +63,7 @@ def _verify_features(output):
 
 
 @contextmanager
-def _session():
+def _session(timeout=lambda seconds: seconds):
     with TemporaryDirectory() as tmp:
         home = Path(tmp) / "home"
         home.mkdir()
@@ -78,10 +78,14 @@ def _session():
         def run(args, payload=b""):
             try:
                 result = subprocess.run(command + args, cwd=work, env=env, input=payload,
-                                        capture_output=True, timeout=600 if payload else 10)
+                                        capture_output=True, timeout=timeout(600 if payload else 10))
             except subprocess.TimeoutExpired:
+                if payload:
+                    raise ProviderUnavailable("Codex generation timed out") from None
                 raise ValueError("Codex timed out") from None
             if result.returncode:
+                if payload:
+                    raise ProviderUnavailable("Codex generation failed")
                 raise ValueError(f"Codex {args[0]} failed")
             return result
 
@@ -118,7 +122,7 @@ def output_mode(preference=None):
 
 
 def generate(provider, request, audit):
-    with _session() as (home, run):
+    with _session(audit.timeout) as (home, run):
         _verify_features(run(["features", "list"]).stdout)
 
         # Only the explicitly selected login is visible in the clean Codex home.
