@@ -1,0 +1,205 @@
+import hashlib
+import io
+import json
+import unittest
+from contextlib import contextmanager, nullcontext, redirect_stdout
+from dataclasses import replace
+from datetime import datetime, timezone
+from importlib.util import find_spec
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+from cadence.execution import Occurrence, PublicationInProgress, Run, UncertainDelivery
+from cadence.n8n.drafts import save_receipt
+
+BRIEF = b"# Technology Brief\n\nOriginal story\n"
+REQUEST = "daily-2026-12-28"
+OCCURRENCE = Occurrence("daily-tech-brief", datetime(2026, 12, 28, 2, 30, tzinfo=timezone.utc))
+PATH = "/storage/v1/object/cadence-briefs/daily/2026-12-28.md"
+READ = PATH.replace("/object/", "/object/authenticated/")
+MISSING = (404, json.dumps({"code": "NoSuchKey"}).encode())
+
+
+class History:
+    def __init__(self, run):
+        self.run = run
+        self.failures = []
+        self.locked = False
+        self.fail_update = False
+
+    @contextmanager
+    def publication_lock(self, _):
+        if self.locked:
+            raise PublicationInProgress("Publication is already in progress")
+        self.locked = True
+        try:
+            yield
+        finally:
+            self.locked = False
+
+    def read(self, run_id):
+        if self.run.id != run_id:
+            raise KeyError(run_id)
+        return self.run
+
+    def update(self, previous, updated):
+        if self.fail_update:
+            raise OSError("History unavailable")
+        if self.run != previous or not self.locked:
+            raise AssertionError("Run changed without a publication claim")
+        self.run = updated
+
+    def record_publication_failure(self, *failure):
+        self.failures.append(failure)
+
+
+class Storage:
+    def __init__(self, reply=MISSING):
+        self.reply = reply
+        self.uploads = []
+        self.after_upload = None
+
+    def request(self, method, path, body=None):
+        if method == "GET" and path == READ:
+            return self.reply
+        if method == "POST" and path == PATH and body == BRIEF:
+            self.uploads.append((path, body))
+            self.reply = (200, body)
+            if self.after_upload:
+                self.after_upload()
+            return 200, b""
+        raise AssertionError((method, path, body))
+
+
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.work = Path(temporary.name).resolve()
+        filename = hashlib.sha256(OCCURRENCE.id.encode()).hexdigest() + ".md"
+        self.draft = self.work / REQUEST / "artifacts" / filename
+        self.draft.parent.mkdir(parents=True)
+        self.draft.write_bytes(BRIEF)
+        save_receipt(self.draft)
+        self.history = History(Run(OCCURRENCE.id, OCCURRENCE.scheduled_at, OCCURRENCE.scheduled_at,
+                                   str(self.draft), "publishing", 1))
+        self.storage = Storage()
+
+    def recover(self, **options):
+        from cadence.n8n.recovery import recover_publication
+
+        def generated_artifacts(path):
+            if path != str(self.draft):
+                raise AssertionError(path)
+            return [REQUEST]
+
+        return recover_publication(self.history, generated_artifacts, self.storage, self.work,
+                                   OCCURRENCE.id, **options)
+
+    def test_exact_readback_confirms_original_publication_without_resending(self):
+        self.storage.reply = (200, BRIEF)
+        run = self.recover()
+        self.assertEqual((run.status, run.delivery_attempts), ("published", 1))
+        self.assertEqual(self.storage.uploads, [])
+
+    def test_even_a_missing_response_needs_independent_absence_confirmation(self):
+        with self.assertRaises(UncertainDelivery):
+            self.recover()
+        self.assertEqual(self.storage.uploads, [])
+        self.assertEqual(self.history.run.delivery_attempts, 1)
+
+    def test_confirmed_absence_reuses_draft_and_counts_one_new_attempt(self):
+        run = self.recover(confirmed_absent=True)
+        self.assertEqual((run.status, run.delivery_attempts), ("published", 2))
+        self.assertEqual(self.storage.uploads, [(PATH, BRIEF)])
+        self.assertEqual(self.draft.read_bytes(), BRIEF)
+        self.assertEqual(self.recover(), run)
+        self.assertEqual(len(self.storage.uploads), 1)
+
+    def test_conflicting_or_denied_readback_never_uploads(self):
+        for reply in [(200, b"Another brief"), (403, b"Denied"), (503, b"Unavailable")]:
+            with self.subTest(reply=reply):
+                self.storage.reply = reply
+                with self.assertRaises(UncertainDelivery):
+                    self.recover(confirmed_absent=True)
+        self.assertEqual(self.storage.uploads, [])
+        self.assertEqual(self.history.run.delivery_attempts, 1)
+
+    def test_acceptance_before_a_history_outage_is_reconciled(self):
+        def lose_connection():
+            self.history.fail_update = True
+
+        self.storage.after_upload = lose_connection
+        with self.assertRaises(OSError):
+            self.recover(confirmed_absent=True)
+        self.history.fail_update = False
+        self.assertEqual(self.history.run.status, "publishing")
+        recovered = self.recover()
+        self.assertEqual((recovered.status, recovered.delivery_attempts), ("published", 2))
+        self.assertEqual(len(self.storage.uploads), 1)
+
+    def test_in_progress_publication_prevents_another_attempt(self):
+        with self.history.publication_lock(OCCURRENCE.id):
+            with self.assertRaisesRegex(RuntimeError, "already in progress"):
+                self.recover(confirmed_absent=True)
+        self.assertEqual(self.storage.uploads, [])
+
+    def test_missing_local_artifact_cannot_be_replaced(self):
+        self.draft.unlink()
+        with self.assertRaisesRegex(ValueError, "missing"):
+            self.recover(confirmed_absent=True)
+        self.assertEqual(self.storage.uploads, [])
+
+    def test_deleted_published_object_is_not_republished(self):
+        self.history.run = replace(self.history.run, status="published")
+        with self.assertRaises(UncertainDelivery):
+            self.recover(confirmed_absent=True)
+        self.assertEqual(self.storage.uploads, [])
+
+    def test_legacy_draft_can_only_reconcile_matching_existing_object(self):
+        self.draft.with_suffix(".sha256").unlink()
+        with self.assertRaisesRegex(ValueError, "predates integrity receipts"):
+            self.recover(confirmed_absent=True)
+        self.storage.reply = (200, BRIEF)
+        self.assertEqual(self.recover().status, "published")
+        self.assertEqual(self.storage.uploads, [])
+
+    def test_edited_draft_cannot_be_uploaded(self):
+        self.draft.write_bytes(b"# Technology Brief\nEdited after generation\n")
+        with self.assertRaisesRegex(ValueError, "cannot be verified"):
+            self.recover(confirmed_absent=True)
+        self.assertEqual(self.storage.uploads, [])
+
+    @unittest.skipUnless(find_spec("psycopg"), "Recovery CLI needs the optional remote extra")
+    def test_recovery_command_uses_original_run_and_reports_reconciled_delivery(self):
+        from cadence.n8n import supabase
+        from cadence.n8n.recovery import main
+
+        self.storage.reply = (200, BRIEF)
+        (self.work / "connection.json").write_text('{"project":"trial"}')
+        (self.work / "installed").write_text("trial")
+        results = self.work / "results"
+        results.mkdir()
+        request = results / REQUEST
+        self.draft.parent.parent.rename(request)
+        draft = request / "artifacts" / self.draft.name
+        self.history.run = replace(self.history.run, artifact=str(draft))
+        queue = Mock()
+        queue.execute.return_value.fetchall.return_value = [(REQUEST,)]
+        output = io.StringIO()
+
+        with (patch.object(supabase, "HOME", self.work),
+              patch.object(supabase, "open_worker_db", return_value=nullcontext(queue)),
+              patch.object(supabase, "worker_dsn", return_value="fake"),
+              patch.object(supabase, "publisher_storage", return_value=nullcontext(self.storage)),
+              patch("cadence.n8n.keychain.credentials", return_value=("password", "key", "publisher")),
+              patch("cadence.postgres_history.PostgresHistory", return_value=self.history),
+              redirect_stdout(output)):
+            self.assertEqual(main([OCCURRENCE.id]), 0)
+
+        self.assertEqual(queue.execute.call_args.args[1], (str(draft),))
+        self.assertEqual(json.loads(output.getvalue()), {
+            "id": OCCURRENCE.id, "status": "published", "attempts": 1,
+        })
+        self.assertEqual(self.storage.uploads, [])

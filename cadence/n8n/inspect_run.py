@@ -1,0 +1,79 @@
+"""Inspect queue evidence for a single n8n request."""
+import argparse
+from datetime import UTC, datetime
+import json
+import sys
+
+from .callbacks import callback_execution_id
+from .worker import PORT
+
+from .worker import WORKFLOW_WAIT
+
+
+def inspect_run(queue, run_id, *, now, output):
+    rows = queue.execute(
+        """SELECT s.step, s.attempt, s.status, s.acknowledged, s.enqueued_at,
+                  s.artifact IS NOT NULL, s.callback, r.id, r.status
+           FROM cadence.steps AS s
+           LEFT JOIN cadence.execution_runs AS r
+             ON s.step IN ('generate', 'publish') AND r.artifact = s.artifact
+           WHERE s.run_id = %s
+           ORDER BY s.enqueued_at, s.step, s.attempt""",
+        (run_id,),
+    ).fetchall()
+    print(f"n8n request {run_id}", file=output)
+    if not rows:
+        print("No queue entries. Check n8n Executions and the worker log.", file=output)
+        return False
+    successor = {"ingest": "generate", "generate": "publish"}
+    recorded_steps = {step for step, *_ in rows}
+    for step, attempt, status, acknowledged, enqueued, has_artifact, callback, occurrence, delivery in rows:
+        print(f"{step} attempt {attempt}: {status} (queued {enqueued.isoformat()})", file=output)
+        if callback:
+            try:
+                child = callback_execution_id(f"http://127.0.0.1:{PORT}", callback)
+            except ValueError:
+                print("  Child execution ID unavailable. Check n8n Executions.", file=output)
+            else:
+                print(f"  n8n child execution {child}. Follow its parent link in n8n.", file=output)
+        if has_artifact:
+            print("  Artifact reference recorded.", file=output)
+        if occurrence:
+            print(f"  Cadence occurrence {occurrence}: {delivery}.", file=output)
+        if status not in {"queued", "running"} and not acknowledged:
+            print("  Callback acknowledgement missing. Check the child execution.", file=output)
+            if status == "succeeded" and successor.get(step) in recorded_steps:
+                print("  n8n already enqueued the next step.", file=output)
+            else:
+                print("  Review before attempting recovery.", file=output)
+        if now - enqueued >= WORKFLOW_WAIT:
+            if status == "running":
+                print("  Past the workflow wait window. The worker may still be active."
+                      " Check its log before recovery.", file=output)
+            elif status == "queued":
+                print("  Past the workflow wait window. Check for an orphaned wait in n8n.",
+                      file=output)
+    return True
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run_id", help="n8n request ID from the worker log")
+    args = parser.parse_args(argv)
+    from .keychain import credentials
+    from .supabase import HOME, open_worker_db
+
+    try:
+        params = json.loads((HOME / "connection.json").read_text())
+        worker, _, _ = credentials(params["project"])
+        with open_worker_db(params, worker) as queue:
+            found = inspect_run(queue, args.run_id, now=datetime.now(UTC), output=sys.stdout)
+    except (Exception, SystemExit) as error:
+        print(f"Queue inspection unavailable ({type(error).__name__})."
+              " Check the Supabase connection and Keychain setup.", file=sys.stderr)
+        return 1
+    return 0 if found else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,5 +1,7 @@
 """Install a dedicated n8n schema and run one private, local Technology Brief."""
+from contextlib import contextmanager
 from getpass import getpass
+import http.client
 import json
 import os
 from pathlib import Path
@@ -107,7 +109,58 @@ def deploy(project, settings, *, update_schedule=False):
     (HOME / 'deployed').touch()
 
 
-def main(admin, worker, key, publisher, *, resume_id=None, scheduled=None, catch_up=False, check_only=False):
+
+def _database_settings(params):
+    return dict(host=params['host'], port=5432, dbname='postgres', sslmode='verify-full',
+                sslrootcert=params['ca'], connect_timeout=20)
+
+
+def worker_dsn(params, password):
+    return psycopg.conninfo.make_conninfo(
+        **_database_settings(params), user='cadence_worker.' + params['project'], password=password,
+    )
+
+
+@contextmanager
+def open_worker_db(params, password, **options):
+    with psycopg.connect(worker_dsn(params, password), **options) as db:
+        if db.execute("SELECT current_user").fetchone() != ('cadence_worker',):
+            raise RuntimeError("Unexpected worker role.")
+        db.execute("SELECT id FROM cadence.execution_runs LIMIT 0")
+        yield db
+
+
+@contextmanager
+def publisher_storage(params, key, publisher):
+    project = params['project']
+
+    def auth(path, token=None):
+        connection = http.client.HTTPSConnection(project + '.supabase.co', timeout=20)
+        headers = {'apikey': key, 'Content-Type': 'application/json'}
+        if token:
+            headers['Authorization'] = 'Bearer ' + token
+        body = {} if token else {'email': params['publisher'], 'password': publisher}
+        try:
+            connection.request('POST', '/auth/v1/' + path, json.dumps(body), headers)
+            response = connection.getresponse()
+            if response.status not in (200, 204):
+                raise RuntimeError('Publisher authentication failed')
+            return json.loads(response.read() or b'{}')
+        finally:
+            connection.close()
+
+    token = auth('token?grant_type=password')['access_token']
+    try:
+        yield SupabaseStorage(project, key, token)
+    finally:
+        try:
+            auth('logout?scope=local', token)
+        except Exception:
+            print('Publisher logout unconfirmed.')
+
+
+def main(admin, worker, key, publisher, *, resume_id=None, scheduled=None, catch_up=False,
+         check_only=False, retry_unclaimed=False):
     os.umask(0o077)
     HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.environ.setdefault('CADENCE_CODEX_HOME', str(Path.home()/'.codex'))
@@ -115,8 +168,7 @@ def main(admin, worker, key, publisher, *, resume_id=None, scheduled=None, catch
         raise SystemExit("Codex CLI login required.")
     params = json.loads((HOME / 'connection.json').read_text())
     project = params['project']
-    settings = dict(host=params['host'], port=5432, dbname='postgres', sslmode='verify-full',
-                    sslrootcert=params['ca'], connect_timeout=20)
+    settings = _database_settings(params)
     config = ROOT / '.cadence/autonomous-trial/feeds.json'
     if not config.is_file() or not Path(settings['sslrootcert']).is_file():
         raise SystemExit("Missing feed configuration or Supabase CA.")
@@ -131,43 +183,40 @@ def main(admin, worker, key, publisher, *, resume_id=None, scheduled=None, catch
             install(admin, project, settings)
         if not scheduled and not check_only:
             deploy(project, settings)
-        dsn = psycopg.conninfo.make_conninfo(**settings, user='cadence_worker.'+project, password=worker)
-        with psycopg.connect(dsn) as db:
-            if db.execute("SELECT current_user").fetchone() != ('cadence_worker',):
-                raise SystemExit("Unexpected worker role.")
-            db.execute("SELECT id FROM cadence.execution_runs LIMIT 0")
-        import http.client
-        def auth(path, token=None):
-            conn = http.client.HTTPSConnection(project+'.supabase.co',timeout=20)
-            headers = {'apikey':key, 'Content-Type':'application/json'}
-            if token:
-                headers['Authorization'] = 'Bearer '+token
-            try:
-                body = {} if token else {'email':params['publisher'], 'password':publisher}
-                conn.request('POST','/auth/v1/'+path,json.dumps(body),headers)
-                response = conn.getresponse()
-                if response.status not in (200,204):
-                    raise RuntimeError('Publisher authentication failed')
-                return json.loads(response.read() or b'{}')
-            finally:
-                conn.close()
+        with open_worker_db(params, worker):
+            pass
+
+        def editor_db():
+            return psycopg.connect(**settings, user='n8n_app.' + project,
+                                   password=private_value('n8n_app'))
+
         def latest():
-            with psycopg.connect(**settings, user='n8n_app.' + project,
-                                 password=private_value('n8n_app')) as editor:
+            with editor_db() as editor:
                 return editor.execute(
                     'SELECT id, status FROM n8n.execution_entity WHERE "workflowId" = %s '
                     'ORDER BY id DESC LIMIT 1', ('cadenceLiveMain',)
                 ).fetchone()
 
-        before = None if check_only else latest()
-        token = auth('token?grant_type=password')['access_token']
-        try:
+        def child_terminated(execution_id):
+            with editor_db() as editor:
+                row = editor.execute(
+                    'SELECT status FROM n8n.execution_entity WHERE id = %s AND "workflowId" = %s',
+                    (int(execution_id), 'cadenceLiveStep'),
+                ).fetchone()
+            return row is not None and row[0] in ('error', 'crashed', 'canceled')
+
+        before = None if check_only or retry_unclaimed else latest()
+        with publisher_storage(params, key, publisher) as storage:
             if check_only:
                 print("Worker access and publisher sign-in PASS")
                 return
-            result = run(config, HOME / 'results', dsn, SupabaseStorage(project,key,token),
-                         resume_id=resume_id, scheduled=scheduled, catch_up=catch_up)
+            result = run(config, HOME / 'results', worker_dsn(params, worker), storage,
+                         resume_id=resume_id, scheduled=scheduled, catch_up=catch_up,
+                         child_terminated=child_terminated if retry_unclaimed else None)
             print('Local brief:',result)
+            if retry_unclaimed:
+                print('Storage verified. Use the n8n request ID above to inspect the replacement execution.')
+                return
             for _ in range(15):
                 completed = latest()
                 if completed and (not before or completed[0] > before[0] or
@@ -179,13 +228,10 @@ def main(admin, worker, key, publisher, *, resume_id=None, scheduled=None, catch
                         break
                 time.sleep(2)
             raise SystemExit('Storage verified. Check the n8n parent execution before any further action.')
-        finally:
-            try:
-                auth('logout?scope=local', token)
-            except Exception:
-                print('Publisher logout unconfirmed.')
     except Exception as error:
         print('Stopped:',type(error).__name__,getattr(error,'sqlstate',None) or '')
+        if isinstance(error, ImportError):
+            print('Check that the checkout and virtual environment match, then run daemon health.')
         if type(error) is RuntimeError:
             print(str(error)[:180])
         if isinstance(error, psycopg.Error) and error.sqlstate:

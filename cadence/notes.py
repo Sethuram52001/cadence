@@ -28,18 +28,26 @@ class BriefDestination:
         self.path = f"cadence-briefs/daily/{day.isoformat()}.md"
         self.content = content
 
-    def lookup(self, key: str):
+    def readback(self):
         status, data = self.storage.request("GET", "/storage/v1/object/authenticated/" + self.path)
-        if status == 200 and data == self.content:
-            return "published"
-        # Storage can mask a denied read as NoSuchKey.
-        if self.confirmed_absent and status in (400, 404):
+        if status == 200:
+            return "published" if data == self.content else "conflicting"
+        if status in (400, 404):
             try:
                 error = json.loads(data)
             except ValueError:
                 return "unknown"
             if isinstance(error, dict) and error.get("code") == "NoSuchKey":
-                return "missing"
+                return "absent_or_denied"
+        return "unknown"
+
+    def lookup(self, key: str):
+        outcome = self.readback()
+        if outcome == "published":
+            return outcome
+        # Storage can mask a denied read as NoSuchKey.
+        if outcome == "absent_or_denied" and self.confirmed_absent:
+            return "missing"
         return "unknown"
 
     def publish(self, key: str, artifact: str) -> None:

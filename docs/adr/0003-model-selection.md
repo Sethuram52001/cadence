@@ -39,12 +39,11 @@ providers. Remote scheduling and other workflows have separate
 provider decisions.
 
 The [MVP baseline](../specs/product-requirements.md#data-sharing-and-ai)
-remains one external provider across execution modes. Keep comparing
+remains one external provider for manual and locally scheduled briefs. Keep comparing
 local alternatives on the same approved public articles as needed.
 Evaluate Open Responses for compatible HTTP endpoints.
 
 Switch adapters by configuration alone. Verify source references, factual
 accuracy and output structure. Measure latency, memory pressure and usage.
 Test a denied fallback with fake providers and confirm that no data leaves
-the Mac. Separately verify an authorized model path for a remote job with
-the Mac off. A locally invoked CLI can still send inputs externally.
+the Mac. Verify a remote model path if remote scheduling resumes. A locally invoked CLI can still send inputs externally.

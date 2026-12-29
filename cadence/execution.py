@@ -50,6 +50,10 @@ class UncertainDelivery(RuntimeError):
     pass
 
 
+class PublicationInProgress(RuntimeError):
+    pass
+
+
 class ExecutionEngine:
     def __init__(self, history: History, generate: Callable[[str], str], *,
                  clock: Callable[[], datetime]):
