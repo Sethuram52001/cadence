@@ -112,7 +112,9 @@ export function definitions(mode: 'scheduled' | 'live' | 'sandbox', sandboxWait 
     const wait = node({ type: 'n8n-nodes-base.wait', version: 1.1, config: {
       name: `Await attempt ${attempt}`, position: [x + 140, y], webhookId: `cadence-wait-${attempt}`,
       parameters: { resume: 'webhook', httpMethod: 'POST', limitWaitTime: true,
-        limitType: 'afterTimeInterval', resumeAmount: waitSeconds, resumeUnit: 'seconds',
+        limitType: 'afterTimeInterval',
+        resumeAmount: live ? `={{ ${original}.step === "generate" ? 1800 : ${waitSeconds} }}` : waitSeconds,
+        resumeUnit: 'seconds',
         options: { webhookSuffix: `attempt-${attempt}` } },
     } });
     const result = credential(`Read attempt ${attempt}`, {

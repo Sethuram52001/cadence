@@ -77,6 +77,67 @@ can continue with that successor. Otherwise review the execution before
 resending a callback or attempting recovery. Restoring database access
 does not start recovery.
 
+## Failure alerts
+
+To send alerts to macOS Notification Center, create the opt-in marker
+from the repository root.
+
+```sh
+touch .cadence/n8n-supabase/notifications.enabled
+```
+
+Remove the marker to turn alerts off. The worker reports failed actions,
+unconfirmed delivery, and queue or callback failures that need review.
+Successful fallback and recovered callbacks stay quiet. A private receipt
+under `.cadence/n8n-supabase/alert-receipts` prevents another send for the
+same workflow, occurrence and step, including after a lost acknowledgement.
+Notification Center needs the logged-in Mac session. Use the worker log
+for failures before it starts processing the execution.
+
+## Configure a fallback model
+
+Optionally add a top-level `fallback_provider` object to the private feed
+configuration at `.cadence/autonomous-trial/feeds.json`. For example,
+configure an installed and approved local Ollama model.
+
+```json
+{
+  "kind": "ollama",
+  "model": "cadence-summarizer:16k",
+  "authorized": true,
+  "num_ctx": 16384,
+  "num_predict": 4096,
+  "structured_output": "prompt"
+}
+```
+
+Use the [local Ollama setup](ollama.md), including disabled cloud features
+on the Ollama server at port 11434.
+Set `workflow.corrective_retries` to `1` to allow one correction of
+invalid model output. The local `cadence-summarizer:16k` trial used this
+setting to produce a validated five-story brief.
+With no fallback configured, the worker uses Luna. With a fallback
+configured, a generation transport failure can start one fresh generation
+attempt using the same article snapshot. The attempts share the workflow's
+call budget. The primary gets up to four minutes. A fallback over Ollama
+gets the rest of a 25-minute generation budget and up to 20 minutes per
+request once n8n has the extended wait. Other fallbacks keep the
+eight-minute total budget.
+Invalid output and failed configuration or permission checks stop the step.
+Inspect the `.models.json` file alongside the draft for the model attempts.
+
+For an existing installation, refresh the workflows between runs to
+publish the 30-minute generation wait. Ingest and publication keep their
+10-minute waits. The refresh replaces editor changes and briefly restarts
+the dedicated n8n container. Export any dashboard edits first.
+
+```sh
+.venv/bin/python -m cadence.n8n.daemon refresh-workflows
+```
+
+Until the refresh succeeds, the worker keeps the eight-minute fallback
+budget to fit the existing n8n wait.
+
 ## Retry an expired request that never started
 
 Use this only for today's scheduled brief if the worker stopped before

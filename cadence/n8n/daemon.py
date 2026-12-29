@@ -170,6 +170,15 @@ def control(action):
     if action == "status":
         print("Agent loaded" if running else "Agent stopped", "| 08:00 IST |", HOME / "daily.log")
         return
+    if action == "refresh-workflows":
+        from .worker import worker_lock
+
+        with worker_lock(HOME / "results"):
+            subprocess.run(["npm", "--prefix", str(STACK), "run", "build", "--",
+                            str(HOME / "scheduled"), "--scheduled"], check=True)
+            deploy(params["project"], {"host": params["host"], "sslrootcert": params["ca"]},
+                   update_schedule=True)
+        return
     if action in ("stop", "disable"):
         if running:
             subprocess.run(["launchctl", "bootout", target], check=True)
@@ -216,7 +225,8 @@ def control(action):
 def cli():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("install", "start", "stop", "disable", "status",
-                                           "credentials", "serve", "health", "run-scheduled"))
+                                           "credentials", "serve", "health", "refresh-workflows",
+                                           "run-scheduled"))
     parser.add_argument("scheduled_at", nargs="?", type=datetime.fromisoformat)
     parser.add_argument("--catch-up", action="store_true")
     parser.add_argument("--ensure-editor", action="store_true")
