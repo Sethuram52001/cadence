@@ -25,6 +25,8 @@ class History:
     def __init__(self, run):
         self.run = run
         self.failures = []
+        self.origins = []
+        self.partial_successes = []
         self.locked = False
         self.fail_update = False
 
@@ -52,6 +54,14 @@ class History:
 
     def record_publication_failure(self, *failure):
         self.failures.append(failure)
+
+    def begin_delivery(self, previous, pending, origin):
+        self.update(previous, pending)
+        self.origins.append((pending.delivery_attempts, origin))
+
+    def record_partial_success(self, previous, partial):
+        self.update(previous, partial)
+        self.partial_successes.append(partial.delivery_attempts)
 
 
 class Storage:
@@ -109,12 +119,38 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.storage.uploads, [])
         self.assertEqual(self.history.run.delivery_attempts, 1)
 
+    def test_manual_recovery_keeps_prior_partial_success_failure(self):
+        from cadence.execution import ExecutionEngine
+
+        original_failure = (OCCURRENCE.id, 1, "UncertainDelivery")
+        self.history.record_publication_failure(*original_failure)
+        engine = ExecutionEngine(self.history, lambda _: self.fail("Draft already generated"),
+                                 clock=lambda: OCCURRENCE.scheduled_at)
+        with self.history.publication_lock(OCCURRENCE.id):
+            partial = engine.mark_partial(OCCURRENCE.id)
+        self.assertEqual(partial.status, "partial_success")
+
+        recovered = self.recover(confirmed_absent=True)
+
+        self.assertEqual((recovered.id, recovered.status, recovered.delivery_attempts),
+                         (OCCURRENCE.id, "published", 2))
+        self.assertEqual(self.history.origins, [(2, "manual")])
+        self.assertEqual(self.history.failures, [original_failure])
+        self.assertEqual(self.history.partial_successes, [1])
+        self.assertEqual(self.storage.uploads, [(PATH, BRIEF)])
+
     def test_confirmed_absence_reuses_draft_and_counts_one_new_attempt(self):
         run = self.recover(confirmed_absent=True)
         self.assertEqual((run.status, run.delivery_attempts), ("published", 2))
         self.assertEqual(self.storage.uploads, [(PATH, BRIEF)])
         self.assertEqual(self.draft.read_bytes(), BRIEF)
         self.assertEqual(self.recover(), run)
+        self.assertEqual(len(self.storage.uploads), 1)
+
+    def test_legacy_history_can_retry_without_recording_an_origin(self):
+        recovered = self.recover(confirmed_absent=True, publication_history_enabled=False)
+        self.assertEqual((recovered.status, recovered.delivery_attempts), ("published", 2))
+        self.assertEqual(self.history.origins, [])
         self.assertEqual(len(self.storage.uploads), 1)
 
     def test_conflicting_or_denied_readback_never_uploads(self):
@@ -203,3 +239,53 @@ class RecoveryTests(unittest.TestCase):
             "id": OCCURRENCE.id, "status": "published", "attempts": 1,
         })
         self.assertEqual(self.storage.uploads, [])
+
+
+class PublicationRetryClassificationTests(unittest.TestCase):
+    def test_rate_limit_with_absent_readback_is_explicitly_retryable(self):
+        from cadence.execution import RetryablePublication
+        from cadence.notes import BriefDestination
+
+        storage = Mock()
+        storage.request.side_effect = [
+            (429, b'{"message":"rate limit"}'),
+            (404, b'{"code":"NoSuchKey"}'),
+        ]
+        destination = BriefDestination(storage, OCCURRENCE.scheduled_at.date(), BRIEF,
+                                       confirmed_absent=False, allow_retry=True)
+        with self.assertRaises(RetryablePublication):
+            destination.publish(OCCURRENCE.id, "ignored")
+        self.assertEqual(storage.request.call_count, 2)
+
+    def test_automatic_retry_reconciles_existing_exact_object_without_resending(self):
+        from cadence.execution import ExecutionEngine
+        from cadence.notes import BriefDestination
+
+        run = Run(OCCURRENCE.id, OCCURRENCE.scheduled_at, OCCURRENCE.scheduled_at,
+                  "saved draft", "retryable_publication", 1)
+        history = History(run)
+        storage = Storage((200, BRIEF))
+        destination = BriefDestination(storage, OCCURRENCE.scheduled_at.date(), BRIEF,
+                                       confirmed_absent=False, allow_retry=True)
+        engine = ExecutionEngine(history, lambda _: self.fail("Draft already generated"),
+                                 clock=lambda: run.started_at)
+        with history.publication_lock(run.id):
+            completed = engine.deliver(run.id, destination, delivery_origin="automatic")
+
+        self.assertEqual((completed.status, completed.delivery_attempts), ("published", 1))
+        self.assertEqual(history.origins, [])
+        self.assertEqual(storage.uploads, [])
+
+    def test_ambiguous_or_conflicting_storage_outcome_never_becomes_retryable(self):
+        from cadence.notes import BriefDestination
+
+        for status, readback in ((429, (403, b"Forbidden")), (429, (200, b"different")),
+                                 (503, MISSING)):
+            with self.subTest(status=status, readback=readback):
+                storage = Mock()
+                storage.request.side_effect = [(status, b""), readback]
+                destination = BriefDestination(storage, OCCURRENCE.scheduled_at.date(), BRIEF,
+                                               confirmed_absent=False, allow_retry=True)
+                with self.assertRaises(UncertainDelivery):
+                    destination.publish(OCCURRENCE.id, "saved draft")
+                self.assertEqual(storage.request.call_count, 2)

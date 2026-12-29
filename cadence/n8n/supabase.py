@@ -135,6 +135,12 @@ def open_worker_db(params, password, **options):
         yield db
 
 
+def publication_history_available(db):
+    return db.execute(
+        "SELECT to_regclass('cadence.publication_attempts') IS NOT NULL"
+    ).fetchone() == (True,)
+
+
 @contextmanager
 def publisher_storage(params, key, publisher):
     project = params['project']
@@ -188,8 +194,8 @@ def main(admin, worker, key, publisher, *, resume_id=None, scheduled=None, catch
             install(admin, project, settings)
         if not scheduled and not check_only:
             deploy(project, settings)
-        with open_worker_db(params, worker):
-            pass
+        with open_worker_db(params, worker) as database:
+            publication_history_enabled = publication_history_available(database)
 
         def editor_db():
             return psycopg.connect(**settings, user='n8n_app.' + project,
@@ -219,7 +225,8 @@ def main(admin, worker, key, publisher, *, resume_id=None, scheduled=None, catch
                          resume_id=resume_id, scheduled=scheduled, catch_up=catch_up,
                          child_terminated=child_terminated if retry_unclaimed else None,
                          report_alert=local_reporter(HOME),
-                         extended_generation=(HOME / EXTENDED_GENERATION_MARKER).is_file())
+                         extended_generation=(HOME / EXTENDED_GENERATION_MARKER).is_file(),
+                         publication_history_enabled=publication_history_enabled)
             print('Local brief:',result)
             if retry_unclaimed:
                 print('Storage verified. Use the n8n request ID above to inspect the replacement execution.')

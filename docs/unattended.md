@@ -138,6 +138,31 @@ the dedicated n8n container. Export any dashboard edits first.
 Until the refresh succeeds, the worker keeps the eight-minute fallback
 budget to fit the existing n8n wait.
 
+## Automatic retries and partial success
+
+n8n can queue two automatic retries for an action with a saved transient
+result. The worker retries temporary feed reads using the same cutoff.
+It preserves the original run and records each attempt in the queue.
+Generation keeps its own corrective retry and fallback rules.
+
+For publication, an explicit rate-limit rejection can be retried using
+the same verified draft and create-only Storage key. The worker checks
+Storage again before another upload. If acceptance remains uncertain,
+the worker stops and alerts for review. A saved draft with terminal or
+unconfirmed publication appears as **Partial Success**. Successful
+automatic recovery stays quiet.
+
+`inspect_run` shows the initial, automatic, and manual delivery attempts
+and their recorded failures. Manual recovery uses the original run and
+preserves those entries after a successful publication.
+
+To roll out the publication changes, apply
+[migration 004](../migrations/004_publication_attempts.sql) as the database
+owner, then [refresh both n8n workflows](#configure-a-fallback-model)
+between runs. Earlier delivery attempts show origin `unknown`. Until
+migration 004 is applied, the worker keeps its previous publication
+behavior.
+
 ## Retry an expired request that never started
 
 Use this only for today's scheduled brief if the worker stopped before
@@ -158,8 +183,9 @@ If a replacement webhook's outcome is uncertain, use the new request
 ID from the worker log with `inspect_run`. Check its state in n8n before
 trying again.
 
-The live worker still processes attempt 1 for each action. This command
-recovers an unclaimed request by starting a fresh n8n execution.
+This command starts a fresh n8n execution for an unclaimed request.
+Automatic retries use the existing n8n execution after an action records
+a transient result.
 
 ## Recover a saved brief
 

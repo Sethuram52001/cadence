@@ -42,9 +42,11 @@ export function definitions(mode: 'scheduled' | 'live' | 'sandbox', sandboxWait 
   const postgres = live
     ? { id: 'cadenceLivePg', name: 'Cadence Supabase Queue' }
     : { id: 'cadenceProtoPg', name: 'Cadence Prototype Postgres' };
-  const credential = (name: string, parameters: Record<string, unknown>, position: [number, number]) =>
+  const credential = (name: string, parameters: Record<string, unknown>, position: [number, number],
+    alwaysOutputData = false) =>
     node({ type: 'n8n-nodes-base.postgres', version: 2.6,
-      config: { name, parameters, credentials: { postgres }, position } });
+      config: { name, parameters, credentials: { postgres }, position,
+        ...(alwaysOutputData ? { alwaysOutputData: true } : {}) } });
   const main = workflow(mainId, title);
   const webhook = trigger({ type: 'n8n-nodes-base.webhook', version: 2,
     config: { name: live ? 'Run from CLI' : 'Trigger smoke case', position: [0, live ? 100 : 220],
@@ -97,7 +99,7 @@ export function definitions(mode: 'scheduled' | 'live' | 'sandbox', sandboxWait 
     config: { name: 'Return saved outcome', position: [2320, 0] } });
   const fail = node({ type: 'n8n-nodes-base.stopAndError', version: 1,
     config: { name: 'Action needs review', position: [2320, 500], parameters: {
-      errorMessage: '={{ "Action " + $json.step + " attempt " + $json.attempt + " ended as " + $json.status }}',
+      errorMessage: '={{ $json.status === undefined ? "Action result is missing" : "Action " + $json.step + " attempt " + $json.attempt + " ended as " + $json.status }}',
     } } });
   const original = '$("Action input").first().json';
   let entry = start;
@@ -120,7 +122,7 @@ export function definitions(mode: 'scheduled' | 'live' | 'sandbox', sandboxWait 
     const result = credential(`Read attempt ${attempt}`, {
       operation: 'executeQuery', query: `SELECT * FROM ${schema}step_result($1,$2,$3)`,
       options: { queryReplacement: `={{ [${ids}] }}` },
-    }, [x + 280, y]);
+    }, [x + 280, y], true);
     const success = condition(`Succeeded ${attempt}?`, 'succeeded', [x + 420, y]);
     child.connect(entry, 0, enqueue, 0).connect(enqueue, 0, wait, 0)
       .connect(wait, 0, result, 0).connect(result, 0, success, 0)
