@@ -5,6 +5,7 @@ import json
 import sys
 
 from .callbacks import callback_execution_id
+from .supabase import publication_history_available
 from .worker import GENERATION_WAIT, PORT, WORKFLOW_WAIT
 
 
@@ -24,7 +25,8 @@ def inspect_run(queue, run_id, *, now, output, extended_generation=False):
         print("No queue entries. Check n8n Executions and the worker log.", file=output)
         return False
     successor = {"ingest": "generate", "generate": "publish"}
-    recorded_steps = {step for step, *_ in rows}
+    recorded_attempts = {(step, attempt) for step, attempt, *_ in rows}
+    occurrences = set()
     for step, attempt, status, acknowledged, enqueued, has_artifact, callback, occurrence, delivery in rows:
         print(f"{step} attempt {attempt}: {status} (queued {enqueued.isoformat()})", file=output)
         if callback:
@@ -36,12 +38,16 @@ def inspect_run(queue, run_id, *, now, output, extended_generation=False):
                 print(f"  n8n child execution {child}. Follow its parent link in n8n.", file=output)
         if has_artifact:
             print("  Artifact reference recorded.", file=output)
-        if occurrence:
-            print(f"  Cadence occurrence {occurrence}: {delivery}.", file=output)
+        if occurrence and occurrence not in occurrences:
+            occurrences.add(occurrence)
+            status_label = "Partial Success" if delivery == "partial_success" else delivery
+            print(f"  Cadence occurrence {occurrence}: {status_label}.", file=output)
         if status not in {"queued", "running"} and not acknowledged:
             print("  Callback acknowledgement missing. Check the child execution.", file=output)
-            if status == "succeeded" and successor.get(step) in recorded_steps:
+            if status == "succeeded" and (successor.get(step), 1) in recorded_attempts:
                 print("  n8n already enqueued the next step.", file=output)
+            elif status == "transient" and (step, attempt + 1) in recorded_attempts:
+                print(f"  n8n already enqueued {step} attempt {attempt + 1}.", file=output)
             else:
                 print("  Review before attempting recovery.", file=output)
         wait = GENERATION_WAIT if extended_generation and step == "generate" else WORKFLOW_WAIT
@@ -52,6 +58,26 @@ def inspect_run(queue, run_id, *, now, output, extended_generation=False):
             elif status == "queued":
                 print("  Past the workflow wait window. Check for an orphaned wait in n8n.",
                       file=output)
+    if occurrences and publication_history_available(queue):
+        run_ids = sorted(occurrences)
+        attempts = queue.execute(
+            """SELECT a.run_id, a.attempt, a.origin, f.reason
+               FROM cadence.publication_attempts AS a
+               LEFT JOIN cadence.publication_failures AS f USING (run_id, attempt)
+               WHERE a.run_id = ANY(%s)
+               UNION ALL
+               SELECT run_id, delivery_attempts, NULL, NULL
+               FROM cadence.publication_partial_successes
+               WHERE run_id = ANY(%s)
+               ORDER BY run_id, attempt, origin NULLS LAST""",
+            (run_ids, run_ids),
+        ).fetchall()
+        for occurrence, attempt, origin, reason in attempts:
+            if origin is None:
+                detail = f"Previously recorded Partial Success after {attempt} delivery attempts"
+            else:
+                detail = f"Delivery attempt {attempt} ({origin}): {reason or 'no failure recorded'}"
+            print(f"  {occurrence} | {detail}.", file=output)
     return True
 
 

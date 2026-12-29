@@ -14,9 +14,9 @@ from pathlib import Path
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
-from cadence.execution import ExecutionEngine, Occurrence, Run
+from cadence.execution import ExecutionEngine, Occurrence, RetryablePublication, Run
 from cadence.guardrails import decode_document
-from cadence.ingest import collect
+from cadence.ingest import TransientFeedError, collect
 from cadence.notes import BriefDestination, SupabaseStorage
 from cadence.pool import _article_id, freeze
 from cadence.artifacts import BriefArtifacts
@@ -33,6 +33,8 @@ GENERATION_WAIT = timedelta(seconds=1800)
 PRIMARY_GENERATION_BUDGET = 240
 STANDARD_GENERATION_BUDGET = 480
 LOCAL_FALLBACK_GENERATION_BUDGET = 1500
+# Must match the attempt count in n8n/workflows.ts.
+MAX_ACTION_ATTEMPTS = 3
 
 
 def _trigger(run_id):
@@ -68,15 +70,21 @@ def finish_action(queue, key, callback, status, reference):
 
     # The callback may have reached n8n before its HTTP response timed out.
     # Only n8n enqueues the successor, after reading the persisted result.
-    successor = {"ingest": "generate", "generate": "publish"}.get(key[1])
+    run_id, step, attempt = key
+    successor = {"ingest": "generate", "generate": "publish"}.get(step)
+    expected = None
     if status == "succeeded" and successor:
-        expected = (key[0], successor, 1)
+        expected = run_id, successor, 1
+    elif status == "transient" and attempt < MAX_ACTION_ATTEMPTS:
+        expected = run_id, step, attempt + 1
+    if expected:
         row = queue.execute(
             "SELECT run_id, step, attempt, scenario, status FROM cadence.steps "
             "WHERE (run_id, step, attempt) = (%s,%s,%s)", expected,
         ).fetchone()
         if row == (*expected, "live", "queued"):
-            print(f"n8n already queued {successor} for this run. Continuing.", flush=True)
+            print(f"n8n already queued {expected[1]} attempt {expected[2]} for this run. Continuing.",
+                  flush=True)
             return
     raise RuntimeError("Action result saved. Check n8n before resending the notification.")
 
@@ -128,16 +136,18 @@ def worker_lock(work: Path):
 
 def run(config_path: Path, work: Path, dsn: str, storage: SupabaseStorage, *,
         resume_id: str | None = None, scheduled: Occurrence | None = None,
-        catch_up=False, child_terminated=None, report_alert=None, extended_generation=False) -> Path:
+        catch_up=False, child_terminated=None, report_alert=None, extended_generation=False,
+        publication_history_enabled=True) -> Path:
     """Run a single live daily brief. Return the local draft after verified delivery."""
     with worker_lock(work):
         return _run(config_path, work, dsn, storage, resume_id=resume_id, scheduled=scheduled,
                     catch_up=catch_up, child_terminated=child_terminated, report_alert=report_alert,
-                    extended_generation=extended_generation)
+                    extended_generation=extended_generation,
+                    publication_history_enabled=publication_history_enabled)
 
 
 def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, child_terminated,
-         report_alert, extended_generation):
+         report_alert, extended_generation, publication_history_enabled):
     os.environ.setdefault("CADENCE_CODEX_HOME", str(Path.home() / ".codex"))
     if not shutil.which("codex") or not (Path(os.environ["CADENCE_CODEX_HOME"]) / "auth.json").is_file():
         raise RuntimeError("Check the local Codex login")
@@ -203,12 +213,18 @@ def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, chi
     folder = work.resolve() / run_id
     source = folder / "articles.json"
     files = BriefArtifacts(folder, source, workflow)
+    engine = ExecutionEngine(history, files.generate, clock=lambda: datetime.now(UTC))
     draft = None
     claimed = None
     reference = None
 
     def record_failure(pending, error):
         history.record_publication_failure(pending.id, pending.delivery_attempts, type(error).__name__)
+
+    def mark_partial():
+        if publication_history_enabled:
+            with history.publication_lock(occurrence.id, wait=True):
+                engine.mark_partial(occurrence.id)
 
     def alert(step, outcome):
         if report_alert is None:
@@ -267,26 +283,38 @@ def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, chi
             except Exception:
                 alert("trigger", Outcome.INTERVENTION_REQUIRED)
                 raise
-        for expected in actions:
+        expected_attempt = 1
+        while actions:
+            expected = actions[0]
             try:
                 request, step, attempt, scenario, callback, prior = _claim(queue, run_id)
             except Exception:
-                alert(expected, Outcome.INTERVENTION_REQUIRED)
+                try:
+                    if expected == "publish":
+                        mark_partial()
+                finally:
+                    alert(expected, Outcome.PARTIAL_SUCCESS if expected == "publish"
+                          else Outcome.INTERVENTION_REQUIRED)
                 raise
             key = request, step, attempt
             delivery_started = False
             try:
-                if (request, step, attempt, scenario, prior) != (run_id, expected, 1, "live", reference):
+                if (request, step, attempt, scenario, prior) != (
+                    run_id, expected, expected_attempt, "live", reference,
+                ):
                     raise ValueError("Unexpected action identity or prior artifact")
                 if datetime.now(ZONE).date() != day:
                     raise ValueError("Date changed during the run")
                 if step == "ingest":
-                    started = datetime.now(UTC)
-                    candidate = Run(occurrence.id, occurrence.scheduled_at, started)
-                    if not history.claim(candidate):
-                        raise RuntimeError("Daily run already claimed")
-                    claimed = candidate
-                    cutoff = occurrence.scheduled_at if scheduled else started
+                    if attempt == 1:
+                        started = datetime.now(UTC)
+                        candidate = Run(occurrence.id, occurrence.scheduled_at, started)
+                        if not history.claim(candidate):
+                            raise RuntimeError("Daily run already claimed")
+                        claimed = candidate
+                    elif history.read(occurrence.id) != claimed:
+                        raise RuntimeError("History changed before ingest retry")
+                    cutoff = occurrence.scheduled_at if scheduled else claimed.started_at
                     if scheduled:
                         seen = previous_stories(storage, day)
                         previous = config.get("previous", {})
@@ -312,21 +340,48 @@ def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, chi
                         content, verified = read_draft(draft)
                         if not verified:
                             raise ValueError("Saved brief has no integrity receipt")
-                        destination = BriefDestination(storage, day, content, confirmed_absent=False)
-                        engine = ExecutionEngine(history, files.generate, clock=lambda: datetime.now(UTC))
+                        destination = BriefDestination(storage, day, content, confirmed_absent=False,
+                                                      allow_retry=publication_history_enabled)
                         delivery_started = True
-                        published = engine.deliver(occurrence.id, destination, on_failure=record_failure)
+                        origin = None
+                        if publication_history_enabled:
+                            origin = "initial" if attempt == 1 else "automatic"
+                        published = engine.deliver(
+                            occurrence.id, destination, on_failure=record_failure,
+                            delivery_origin=origin,
+                        )
                         if published.status != "published" or history.read(occurrence.id) != published:
                             raise RuntimeError("Unexpected publication history")
             except Exception as error:
                 print(f"Stopped at {step} ({type(error).__name__})", flush=True)
+                retryable = ((expected == "ingest" and isinstance(error, TransientFeedError))
+                             or (publication_history_enabled and expected == "publish"
+                                 and isinstance(error, RetryablePublication)))
+                if retryable and expected_attempt < MAX_ACTION_ATTEMPTS:
+                    try:
+                        finish_action(queue, key, callback, "transient", None)
+                    except Exception:
+                        try:
+                            if expected == "publish":
+                                mark_partial()
+                        finally:
+                            alert(expected, Outcome.PARTIAL_SUCCESS if expected == "publish"
+                                  else Outcome.INTERVENTION_REQUIRED)
+                        raise
+                    expected_attempt += 1
+                    continue
                 outcome = Outcome.INTERVENTION_REQUIRED
                 if expected == "publish":
-                    outcome = Outcome.DELIVERY_UNCERTAIN if delivery_started else Outcome.PARTIAL_SUCCESS
+                    outcome = (Outcome.DELIVERY_UNCERTAIN if delivery_started and not retryable
+                               else Outcome.PARTIAL_SUCCESS)
+                elif retryable:
+                    outcome = Outcome.RETRIES_EXHAUSTED
                 try:
-                    if claimed and step != "publish" and history.read(occurrence.id) == claimed:
+                    if expected == "publish":
+                        mark_partial()
+                    elif claimed and history.read(occurrence.id) == claimed:
                         history.update(claimed, replace(claimed, status="generation_failed"))
-                    failure = "contract" if isinstance(error, ValueError) else "failed"
+                    failure = "contract" if isinstance(error, ValueError) and not retryable else "failed"
                     finish_action(queue, key, callback, failure, None)
                 finally:
                     alert(expected, outcome)
@@ -334,7 +389,15 @@ def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, chi
             try:
                 finish_action(queue, key, callback, "succeeded", reference)
             except Exception:
-                alert(expected, Outcome.INTERVENTION_REQUIRED)
+                if expected == "generate" and publication_history_enabled:
+                    try:
+                        mark_partial()
+                    finally:
+                        alert("publish", Outcome.PARTIAL_SUCCESS)
+                else:
+                    alert(expected, Outcome.INTERVENTION_REQUIRED)
                 raise
+            actions = actions[1:]
+            expected_attempt = 1
     print(f"PASS | {occurrence.id} | published once | exact Storage readback", flush=True)
     return draft

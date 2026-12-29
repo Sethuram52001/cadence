@@ -143,6 +143,10 @@ class FeedError(ValueError):
     """A publisher failure safe to report without response data or URLs."""
 
 
+class TransientFeedError(FeedError):
+    """A temporary failure reading a publisher feed."""
+
+
 def _fetch(url):
     parts = urlsplit(url)
     connection = http.client.HTTPSConnection(parts.hostname, timeout=15)
@@ -153,7 +157,10 @@ def _fetch(url):
         connection.request("GET", path, headers={"User-Agent": "Cadence/0.1"})
         response = connection.getresponse()
         if response.status != 200:
-            raise FeedError(f"HTTP {response.status}")
+            error = FeedError
+            if response.status in (408, 502, 503, 504) and response.getheader("Retry-After") is None:
+                error = TransientFeedError
+            raise error(f"HTTP {response.status}")
         return response.read(MAX_BYTES + 1)
     finally:
         connection.close()
@@ -180,8 +187,12 @@ def collect(config, cutoff: datetime, *, fetch=None):
     for publisher in publishers:
         try:
             listing = _listing(publisher, sources[publisher], cutoff, fetch or _fetch)
+        except TransientFeedError as error:
+            raise TransientFeedError(f"{publisher}: {error}") from None
         except FeedError as error:
             raise FeedError(f"{publisher}: {error}") from None
+        except (TimeoutError, ConnectionError, http.client.IncompleteRead) as error:
+            raise TransientFeedError(f"{publisher}: incomplete feed ({type(error).__name__})") from None
         except (ValueError, OSError, http.client.HTTPException, OverflowError) as error:
             raise FeedError(f"{publisher}: incomplete feed ({type(error).__name__})") from None
         data["listings"].append(listing)

@@ -117,3 +117,33 @@ class InspectRunTests(unittest.TestCase):
         output = io.StringIO()
         inspect_run(queue, "daily-2026-12-28", now=now, output=output, extended_generation=True)
         self.assertNotIn("Past the workflow wait window", output.getvalue())
+
+    def test_shows_partial_success_and_persisted_delivery_attempt_origins(self):
+        from cadence.n8n.inspect_run import inspect_run
+
+        now = datetime(2026, 12, 28, 3, tzinfo=UTC)
+        occurrence = "daily-brief:2026-12-28T02:30:00+00:00"
+        queue = Mock()
+        queue.execute.return_value.fetchone.return_value = (True,)
+        queue.execute.return_value.fetchall.side_effect = [
+            [
+                ("generate", 1, "succeeded", True, now, True, None, occurrence, "partial_success"),
+                ("publish", 1, "transient", False, now, False, None, None, None),
+                ("publish", 2, "failed", True, now, False, None, None, None),
+            ],
+            [
+                (occurrence, 1, "initial", "RetryablePublication"),
+                (occurrence, 2, "automatic", "UncertainDelivery"),
+                (occurrence, 2, None, None),
+                (occurrence, 3, "manual", None),
+            ],
+        ]
+        output = io.StringIO()
+        inspect_run(queue, "daily-2026-12-28", now=now, output=output)
+        report = output.getvalue()
+        self.assertIn(f"Cadence occurrence {occurrence}: Partial Success.", report)
+        self.assertIn("n8n already enqueued publish attempt 2", report)
+        self.assertIn("Delivery attempt 1 (initial): RetryablePublication", report)
+        self.assertIn("Delivery attempt 2 (automatic): UncertainDelivery", report)
+        self.assertIn("Previously recorded Partial Success after 2 delivery attempts", report)
+        self.assertIn("Delivery attempt 3 (manual): no failure recorded", report)

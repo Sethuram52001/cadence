@@ -32,8 +32,28 @@ class RetryCompletionTests(unittest.TestCase):
     def test_uncertain_publication_alerts_without_repeating_the_upload(self):
         self.run_replacement(fail_publication=True)
 
+    def test_transient_feed_failure_retries_ingest_before_generation(self):
+        self.run_replacement(ingest_failures=1)
+
+    def test_transient_ingest_exhaustion_alerts_once_without_generation(self):
+        self.run_replacement(ingest_failures=3)
+
+    def test_rejected_publication_retries_only_the_saved_brief(self):
+        self.run_replacement(publication_rejections=1)
+
+    def test_publication_exhaustion_records_partial_success_and_alerts_once(self):
+        self.run_replacement(publication_rejections=3)
+
+    def test_pre_migration_publication_keeps_legacy_state_and_does_not_retry(self):
+        self.run_replacement(publication_rejections=1, publication_history_enabled=False)
+
+    def test_saved_brief_is_partial_success_when_generation_callback_cannot_be_confirmed(self):
+        self.run_replacement(lose_generation_callback=True)
+
     def run_replacement(self, *, fail_generation=False, use_fallback=False,
-                        local_fallback=False, fail_publication=False):
+                        local_fallback=False, fail_publication=False, ingest_failures=0,
+                        publication_rejections=0, publication_history_enabled=True,
+                        lose_generation_callback=False):
         scheduled_at = datetime(2026, 12, 29, 2, 30, tzinfo=UTC)
         now = scheduled_at + timedelta(minutes=30)
         slot = Occurrence("daily-tech-brief", scheduled_at)
@@ -45,18 +65,20 @@ class RetryCompletionTests(unittest.TestCase):
         claimed = []
         completed = []
         uploads = []
+        published_objects = []
         model_urls = []
         models = []
         notified = []
         writes = []
         alerts = []
         prior_artifact = None
+        previous_result = None
 
         def trigger(request_id):
             triggered.append(request_id)
 
         def execute(sql, params):
-            nonlocal prior_artifact
+            nonlocal prior_artifact, previous_result
             result = Mock()
             if "SELECT step, attempt, scenario, status, callback" in sql:
                 original_reads.append(params)
@@ -64,15 +86,21 @@ class RetryCompletionTests(unittest.TestCase):
                 return result
             if "cadence.claim_step" in sql:
                 claimed.append(params[0])
-                step = next(steps)
-                new_callback = callback.replace("/17/", "/18/")
-                result.fetchone.return_value = (params[0], step, 1, "live", new_callback, prior_artifact)
+                step, attempt = next(steps)
+                new_callback = callback.replace("/17/attempt-1", f"/18/attempt-{attempt}")
+                result.fetchone.return_value = (params[0], step, attempt, "live", new_callback, prior_artifact)
             elif "cadence.finish_step" in sql:
                 completed.append(params[:4])
-                prior_artifact = params[4]
+                if params[3] == "succeeded":
+                    prior_artifact = params[4]
+                previous_result = params[:4]
                 writes.append(params[0])
             elif "cadence.notify_step" in sql:
                 writes.append(params[0])
+            elif "SELECT run_id, step, attempt, scenario, status" in sql:
+                self.assertTrue(lose_generation_callback)
+                self.assertEqual(params[1:], ("publish", 1))
+                result.fetchone.return_value = None
             else:
                 self.fail(f"Unexpected queue operation: {sql}")
             return result
@@ -81,11 +109,14 @@ class RetryCompletionTests(unittest.TestCase):
 
         def request(method, path, body=None):
             if method == "GET":
-                if path == f"/storage/v1/object/authenticated/{date_path}" and uploads:
-                    return 200, uploads[0][1]
+                if path == f"/storage/v1/object/authenticated/{date_path}" and published_objects:
+                    return 200, published_objects[0]
                 return 404, b'{"code":"NoSuchKey"}'
             self.assertEqual((method, path), ("POST", f"/storage/v1/object/{date_path}"))
             uploads.append((path, body))
+            if len(uploads) <= publication_rejections:
+                return 429, b""
+            published_objects.append(body)
             if fail_publication:
                 raise TimeoutError("Lost Storage acknowledgement")
             return 200, b""
@@ -117,20 +148,39 @@ class RetryCompletionTests(unittest.TestCase):
             return json.dumps(reply(inputs))
 
         def collect_feed(config, cutoff):
+            nonlocal ingest_failures
+            if ingest_failures:
+                from cadence.ingest import TransientFeedError
+
+                ingest_failures -= 1
+                raise TransientFeedError("Feed unavailable")
             return dict(export, providers=config["providers"],
                         fallback_provider=config.get("fallback_provider"))
 
         def notify(base, url, payload):
+            self.assertEqual(previous_result[:3], (payload["run_id"], payload["step"], payload["attempt"]))
             notified.append((url, payload["run_id"]))
-            return True
+            return not (lose_generation_callback and payload["step"] == "generate")
 
-        steps = iter(("ingest", "generate", "publish"))
+        ingest_attempts = min(ingest_failures + 1, 3)
+        publication_attempts = (min(publication_rejections + 1, 3)
+                                if publication_history_enabled else 1)
+        ingest_exhausted = ingest_failures == 3
+        publication_exhausted = publication_rejections == 3 and publication_history_enabled
+        legacy_rejection = publication_rejections and not publication_history_enabled
+        planned = [("ingest", n) for n in range(1, ingest_attempts + 1)]
+        if not ingest_exhausted:
+            planned.append(("generate", 1))
+            if not fail_generation and not lose_generation_callback:
+                planned.extend(("publish", n) for n in range(1, publication_attempts + 1))
+        steps = iter(planned)
         queue = Mock()
         queue.execute.side_effect = execute
         clock = Mock(wraps=datetime)
         clock.now.return_value = now
         history = Mock(wraps=History())
         history.publication_lock = Mock(return_value=nullcontext())
+        history.begin_delivery = Mock(side_effect=lambda previous, pending, origin: history.update(previous, pending))
         history.record_publication_failure = Mock()
         storage = Mock()
         storage.request.side_effect = request
@@ -159,6 +209,18 @@ class RetryCompletionTests(unittest.TestCase):
                 patch("psycopg.connect", side_effect=lambda *args, **kwargs: nullcontext(queue)),
                 redirect_stdout(StringIO()),
             ):
+                if lose_generation_callback:
+                    with self.assertRaisesRegex(RuntimeError, "Action result saved"):
+                        run(config, home / "work", "fake", storage, scheduled=slot,
+                            child_terminated=child_terminated, report_alert=alerts.append)
+                    partial = history.read(slot.id)
+                    self.assertTrue(Path(partial.artifact).is_file())
+                    self.assertEqual((partial.status, partial.delivery_attempts), ("partial_success", 0))
+                    self.assertEqual(alerts, [
+                        FailureEvent(slot.workflow, slot.id, "publish", Outcome.PARTIAL_SUCCESS)
+                    ])
+                    self.assertFalse(uploads)
+                    return
                 if fail_generation:
                     with self.assertRaisesRegex(RuntimeError, "Check n8n and history"):
                         run(config, home / "work", "fake", storage, scheduled=slot,
@@ -169,15 +231,39 @@ class RetryCompletionTests(unittest.TestCase):
                     self.assertFalse(uploads)
                     self.assertEqual(history.read(slot.id).status, "generation_failed")
                     return
-                if fail_publication:
+                if ingest_exhausted:
                     with self.assertRaisesRegex(RuntimeError, "Check n8n and history"):
                         run(config, home / "work", "fake", storage, scheduled=slot,
                             child_terminated=child_terminated, report_alert=alerts.append)
                     self.assertEqual(alerts, [
-                        FailureEvent(slot.workflow, slot.id, "publish", Outcome.DELIVERY_UNCERTAIN)
+                        FailureEvent(slot.workflow, slot.id, "ingest", Outcome.RETRIES_EXHAUSTED)
                     ])
-                    self.assertEqual(len(uploads), 1)
-                    self.assertEqual(history.read(slot.id).delivery_attempts, 1)
+                    self.assertEqual([entry[3] for entry in completed], ["transient", "transient", "failed"])
+                    self.assertFalse(models)
+                    self.assertFalse(uploads)
+                    self.assertEqual(history.read(slot.id).status, "generation_failed")
+                    history.claim.assert_called_once()
+                    self.assertEqual([call.args[1] for call in collect.call_args_list], [scheduled_at] * 3)
+                    return
+                if fail_publication or publication_exhausted or legacy_rejection:
+                    with self.assertRaisesRegex(RuntimeError, "Check n8n and history"):
+                        run(config, home / "work", "fake", storage, scheduled=slot,
+                            child_terminated=child_terminated, report_alert=alerts.append,
+                            publication_history_enabled=publication_history_enabled)
+                    self.assertEqual(alerts, [
+                        FailureEvent(slot.workflow, slot.id, "publish", Outcome.PARTIAL_SUCCESS
+                                     if publication_exhausted else Outcome.DELIVERY_UNCERTAIN)
+                    ])
+                    self.assertEqual(len(uploads), publication_attempts)
+                    self.assertEqual(history.read(slot.id).delivery_attempts, publication_attempts)
+                    self.assertEqual(history.read(slot.id).status,
+                                     "partial_success" if publication_history_enabled else "publishing")
+                    if legacy_rejection:
+                        history.begin_delivery.assert_not_called()
+                    else:
+                        origins = [call.args[2] for call in history.begin_delivery.call_args_list]
+                        self.assertEqual(origins, ["initial"] + ["automatic"] * (publication_attempts - 1))
+                    self.assertEqual(len(models), 1)
                     return
                 draft = run(config, home / "work", "fake", storage, scheduled=slot,
                             child_terminated=child_terminated, report_alert=alerts.append,
@@ -188,23 +274,34 @@ class RetryCompletionTests(unittest.TestCase):
                 attempts = json.loads(draft.with_suffix(".models.json").read_text())
                 self.assertEqual([(a["role"], a["model"], a["succeeded"]) for a in attempts],
                                  [("primary", "gpt-6-luna", False), ("fallback", "backup", True)])
-            self.assertEqual(len(uploads), 1)
-            self.assertEqual(uploads[0][1], draft.read_bytes())
+            self.assertEqual(len(uploads), publication_attempts)
+            self.assertEqual(published_objects, [draft.read_bytes()])
+            self.assertTrue(all(content == draft.read_bytes() for _, content in uploads))
             self.assertEqual(history.read(slot.id).artifact, str(draft))
-            self.assertEqual(collect.call_args.args[1], scheduled_at)
+            self.assertEqual([call.args[1] for call in collect.call_args_list],
+                             [scheduled_at] * ingest_attempts)
 
         child_terminated.assert_called_once_with("17")
         self.assertEqual(original_reads, [(original_request,)])
         fresh_request, = triggered
         self.assertEqual(UUID(fresh_request).version, 4)
         self.assertNotEqual(fresh_request, original_request)
-        self.assertEqual(claimed, [fresh_request] * 3)
-        self.assertEqual(writes, [fresh_request] * 6)
+        self.assertEqual(claimed, [fresh_request] * len(planned))
+        self.assertEqual(writes, [fresh_request] * (2 * len(planned)))
+        history.claim.assert_called_once()
         self.assertEqual(completed, [
-            (fresh_request, step, 1, "succeeded") for step in ("ingest", "generate", "publish")
+            (fresh_request, step, attempt,
+             "transient" if ((step == "ingest" and attempt < ingest_attempts)
+                             or (step == "publish" and attempt < publication_attempts))
+             else "succeeded") for step, attempt in planned
         ])
         finished = history.read(slot.id)
         self.assertEqual((finished.scheduled_at, finished.started_at), (scheduled_at, now))
-        self.assertEqual((finished.status, finished.delivery_attempts), ("published", 1))
-        self.assertEqual(notified, [(callback.replace("/17/", "/18/"), fresh_request)] * 3)
+        self.assertEqual((finished.status, finished.delivery_attempts), ("published", publication_attempts))
+        self.assertEqual([call.args[2] for call in history.begin_delivery.call_args_list],
+                         ["initial"] + ["automatic"] * (publication_attempts - 1))
+        self.assertEqual(notified, [
+            (callback.replace("/17/attempt-1", f"/18/attempt-{attempt}"), fresh_request)
+            for _, attempt in planned
+        ])
         self.assertEqual(model_urls, ["https://example.org/story/0"])

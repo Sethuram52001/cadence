@@ -31,7 +31,9 @@ def _request_matches(request: str, day) -> bool:
 
 
 def _saved_draft(run: Run, work: Path, generated_artifacts) -> tuple[bytes, bool]:
-    if not run.artifact or run.status not in {"ready", "publishing", "published"}:
+    if not run.artifact or run.status not in {
+        "ready", "publishing", "retryable_publication", "partial_success", "published",
+    }:
         raise RecoveryRequired("Run has no generated brief to recover")
     if run.scheduled_at.utcoffset() is None or run.started_at.utcoffset() is None:
         raise RecoveryRequired("Run has no usable date")
@@ -51,7 +53,7 @@ def _saved_draft(run: Run, work: Path, generated_artifacts) -> tuple[bytes, bool
 
 
 def recover_publication(history, generated_artifacts, storage, work: Path, run_id: str, *,
-                        confirmed_absent: bool = False) -> Run:
+                        confirmed_absent: bool = False, publication_history_enabled: bool = True) -> Run:
     """Reconcile delivery under the original run before sending anything."""
     with history.publication_lock(run_id):
         run = history.read(run_id)
@@ -76,12 +78,15 @@ def recover_publication(history, generated_artifacts, storage, work: Path, run_i
 
         def failure(pending, error):
             history.record_publication_failure(pending.id, pending.delivery_attempts, type(error).__name__)
+            if publication_history_enabled:
+                engine.mark_partial(pending.id)
 
         def unexpected_generation(_):
             raise AssertionError("Publication recovery cannot generate a brief")
 
         engine = ExecutionEngine(history, unexpected_generation, clock=lambda: datetime.now(timezone.utc))
-        return engine.deliver(run.id, destination, on_failure=failure)
+        origin = "manual" if publication_history_enabled else None
+        return engine.deliver(run.id, destination, on_failure=failure, delivery_origin=origin)
 
 
 def main(argv=None) -> int:
@@ -93,7 +98,7 @@ def main(argv=None) -> int:
     try:
         from cadence.postgres_history import PostgresHistory
         from .keychain import credentials
-        from .supabase import HOME, open_worker_db, publisher_storage, worker_dsn
+        from .supabase import HOME, open_worker_db, publication_history_available, publisher_storage, worker_dsn
 
         params = json.loads((HOME / "connection.json").read_text())
         if (HOME / "installed").read_text() != params["project"]:
@@ -101,6 +106,8 @@ def main(argv=None) -> int:
         worker, key, publisher = credentials(params["project"])
         history = PostgresHistory(worker_dsn(params, worker))
         with open_worker_db(params, worker, autocommit=True) as queue:
+            publication_history_enabled = publication_history_available(queue)
+
             def generated_artifacts(path):
                 return [row[0] for row in queue.execute(
                     "SELECT DISTINCT run_id FROM cadence.steps "
@@ -109,7 +116,8 @@ def main(argv=None) -> int:
 
             with publisher_storage(params, key, publisher) as storage:
                 run = recover_publication(history, generated_artifacts, storage, HOME / "results",
-                                          args.run_id, confirmed_absent=args.confirmed_absent)
+                                          args.run_id, confirmed_absent=args.confirmed_absent,
+                                          publication_history_enabled=publication_history_enabled)
     except (RecoveryRequired, PublicationInProgress, UncertainDelivery) as error:
         print(f"Publication recovery stopped. {error}", file=sys.stderr)
         return 1

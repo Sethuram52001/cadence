@@ -91,3 +91,22 @@ class LiveCallbackTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Action result saved"):
                 finish_action(queue, ("r", "publish", 1), "callback", "succeeded", "draft")
         self.assertEqual(queue.execute.call_count, 2)
+
+    def test_lost_transient_ack_requires_exact_next_attempt(self):
+        from unittest.mock import Mock, patch
+        from cadence.n8n.worker import finish_action
+
+        with patch("cadence.n8n.worker.notify", return_value=False):
+            queue = Mock()
+            queue.execute.return_value.fetchone.return_value = ("r", "publish", 2, "live", "queued")
+            finish_action(queue, ("r", "publish", 1), "callback", "transient", None)
+            self.assertEqual(queue.execute.call_args.args[1], ("r", "publish", 2))
+
+            for queued in (("r", "publish", 3, "live", "queued"),
+                           ("r", "publish", 2, "live", "running"),
+                           ("r", "generate", 2, "live", "queued"),
+                           None):
+                with self.subTest(queued=queued):
+                    queue.execute.return_value.fetchone.return_value = queued
+                    with self.assertRaisesRegex(RuntimeError, "Action result saved"):
+                        finish_action(queue, ("r", "publish", 1), "callback", "transient", None)

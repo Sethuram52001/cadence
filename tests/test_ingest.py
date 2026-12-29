@@ -132,3 +132,24 @@ class IngestionTest(unittest.TestCase):
             connection.return_value.getresponse.return_value.status = 301
             with self.assertRaisesRegex(ValueError, "^Lab: HTTP 301$"):
                 collect(self.config, self.now)
+
+    def test_transient_feed_read_is_classified_without_exposing_the_url(self):
+        from unittest.mock import patch
+        from cadence.ingest import TransientFeedError
+
+        self.config["feeds"]["Lab"]["url"] += "?private=value"
+        with patch("cadence.ingest.http.client.HTTPSConnection") as connection:
+            transport = connection.return_value
+            transport.getresponse.side_effect = TimeoutError("private address")
+            with self.assertRaisesRegex(TransientFeedError, "^Lab: incomplete feed \\(TimeoutError\\)$"):
+                collect(self.config, self.now)
+            transport.getresponse.side_effect = None
+            response = transport.getresponse.return_value
+            response.status = 503
+            response.getheader.return_value = None
+            with self.assertRaisesRegex(TransientFeedError, "^Lab: HTTP 503$"):
+                collect(self.config, self.now)
+            response.getheader.return_value = "120"
+            with self.assertRaises(ValueError) as failure:
+                collect(self.config, self.now)
+            self.assertNotIsInstance(failure.exception, TransientFeedError)
