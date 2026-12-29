@@ -51,13 +51,16 @@ project from the repository root.
 
 ```sh
 pyenv install -s
-uv sync --locked
+uv sync --locked --extra remote
 source .venv/bin/activate
 make verify
 ```
 
 With Node.js 22 or later installed, `make verify` also runs the offline
 iPhone authentication simulations. CI requires these checks.
+
+The `remote` extra installs the PostgreSQL driver used by the local n8n
+integration and its offline tests.
 
 For workflow development, use Node.js 24 and run `npm --prefix n8n ci`
 followed by `npm --prefix n8n test`. See [n8n development](n8n/README.md).

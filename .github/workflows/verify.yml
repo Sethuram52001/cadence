@@ -12,5 +12,5 @@ jobs:
         with:
           python-version-file: .python-version
       - run: python3 -m pip install uv==0.11.32
-      - run: uv sync --locked
+      - run: uv sync --locked --extra remote
       - run: make verify
