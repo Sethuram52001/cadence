@@ -72,9 +72,9 @@ class HealthCommandTests(unittest.TestCase):
             codex.touch(mode=0o700)
             agents = home / "Library/LaunchAgents"
             agents.mkdir(parents=True)
-            (agents / f"{daemon.LABEL}.plist").write_bytes(
-                plistlib.dumps(daemon.launch_config(home, home, "python", str(home))),
-            )
+            with patch("pathlib.Path.home", return_value=home):
+                agent_config = daemon.launch_config(home, home, "python", str(home))
+            (agents / f"{daemon.LABEL}.plist").write_bytes(plistlib.dumps(agent_config))
             (home / ".codex").mkdir()
             (home / ".codex/auth.json").touch()
 
@@ -106,7 +106,7 @@ class HealthCommandTests(unittest.TestCase):
 
     def test_ready_setup_uses_readiness_and_storage_read_without_running_workflow(self):
         code, output, _, requests = self.command()
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 0, output)
         for check in ("Worker", "Docker", "n8n", "Codex", "Supabase database", "Supabase Storage"):
             self.assertIn(f"PASS {check}", output)
         self.assertIn("Live authorization unverified", output)
@@ -134,7 +134,7 @@ class HealthCommandTests(unittest.TestCase):
 
     def test_absent_briefs_cannot_verify_storage_read_permissions(self):
         code, output, _, requests = self.command(storage_status=404, storage_body=b'{"code":"NoSuchKey"}')
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 0, output)
         self.assertIn("UNVERIFIED Supabase Storage", output)
         self.assertEqual(sum(path.startswith("/storage/v1/") for _, path in requests), 3)
 
