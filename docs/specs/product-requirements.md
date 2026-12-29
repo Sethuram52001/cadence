@@ -12,10 +12,12 @@ to the original articles. Users define workflows, shared settings,
 overrides, schedules and permissions in code. Personal settings and
 credentials stay out of shared source.
 
-The macOS CLI supports manual execution and a single history view for
-local and remote runs. Scheduled work can run on the Mac with automatic
-catch-up or remotely while the Mac is off. Workflows run directly with
-their configured permissions. Keep the core portable.
+The MVP requires manual CLI execution. Use the n8n Executions
+dashboard to inspect workflow runs. A dedicated CLI history view is deferred.
+[Local n8n](../adr/0005-local-n8n.md) orchestrates the daily workflow on
+the Mac using a Python worker and Supabase. Remote scheduling and generation
+while the Mac is off are deferred. Workflows run with their configured
+permissions. Keep the core portable.
 
 Delivery has two milestones, both required for the MVP.
 
@@ -51,17 +53,19 @@ cannot expand a workflow's permissions.
 
 ## Scheduled work
 
-The local daemon handles manual and locally scheduled runs. For a manual
+The [local daemon](../unattended.md) runs the worker for n8n. The following
+manual controls are release requirements. For a manual
 request, the CLI tries once to start an enabled but stopped daemon, waits
 briefly for readiness and submits the request once. If startup fails,
 explain how to recover. Leave an explicitly disabled daemon stopped.
 Closing the terminal after acceptance leaves the run active.
 
-Both runners require database access. If the Mac is off at 8 AM and
-wakes at noon with access to Supabase, a local brief
-due at 8 AM starts automatically at noon. A remote brief due at 8 AM
-runs and publishes independently of the Mac. Opening the Mac at noon
-must not repeat the remote occurrence.
+The daily brief runs at 08:00 Asia/Kolkata. On-time execution requires
+a logged-in, awake Mac with network, Keychain and Supabase access. On
+startup or wake, check today's occurrence only. If the Mac wakes at noon
+after missing 8 AM, start the eligible brief once. Skip earlier days.
+If pickup already ran, Shortcuts can retrieve the late publication on
+its next run.
 
 History records the scheduled time and actual start time separately for
 scheduled runs. Execution duration excludes any delay before work starts.
@@ -71,7 +75,7 @@ at 12:01 PM has a four-hour start delay and a one-minute execution duration.
 Each scheduled occurrence has at most one run. **Run early** is available
 only for local schedules in the MVP. It links a manual run to the selected
 occurrence when execution starts, even if the run later fails. **Run now**
-is independent and leaves both local and remote schedules intact.
+is independent and leaves the schedule intact.
 
 For an 8 AM local schedule, these actions have different effects.
 
@@ -87,10 +91,9 @@ because it expired. It contributes no runs, attempts or execution failures.
 
 ## Data sharing and AI
 
-The MVP baseline is one external AI provider for all three execution
-modes. The [provider comparison](../adr/0003-model-selection.md) will
-inform any change to that scope. A remote brief must be able to use its
-configured model while the Mac is off.
+The MVP requires one external provider for manual and locally scheduled
+briefs. The initial daily choice is [GPT-6 Luna via Codex CLI](../adr/0003-model-selection.md).
+Running the CLI locally still requires permission to send inputs externally.
 
 AI steps inherit the workflow's default model. A step can override its
 model and optionally name one fallback. Removing an override restores
@@ -132,7 +135,9 @@ outcome and attempts in history.
 ## History, recovery and alerts
 
 Supabase PostgreSQL holds one [authoritative history](../adr/0002-history-and-artifacts.md)
-for local and remote runs. The CLI identifies where each run executed.
+for manual and locally scheduled runs. Use n8n Executions to inspect
+workflow progress and errors. Use the worker log and persisted run and
+step records to confirm delivery and diagnose interrupted executions.
 If the database is unreachable, fail the request before starting workflow
 steps. A failed history query reports that history is unavailable.
 
@@ -172,14 +177,14 @@ plus a separate authorized end-to-end trial. A week of daily use is optional.
 | Run the brief manually from the CLI | Terminal and file output reflect the same brief. An independent run leaves the schedule intact. |
 | Request a run with the enabled daemon stopped, then close the terminal after acceptance | The CLI starts the daemon once. The accepted run finishes once. |
 | Request a run with the daemon explicitly disabled | The daemon stays stopped and the CLI explains how to enable it. |
-| Advance a controlled clock past a scheduled time with the Mac off | Local work catches up once. Remote work publishes once without waiting for the Mac. Both outcomes appear in CLI history. |
-| Simulate an unreachable database before local or remote execution | The request fails before any model call or delivery. Restoring connectivity alone starts no work. |
+| Advance a controlled clock past a scheduled time with the Mac off | Wake the Mac later that day. Today's brief runs and publishes once, with scheduled and actual start times in persisted history. Inspect the execution in n8n. Earlier days are skipped. |
+| Simulate an unreachable database before manual or locally scheduled execution | The request fails before any model call or delivery. Restoring connectivity alone starts no work. |
 | Simulate a database outage after a delivery succeeds | The runner reports the failure and stops. The successful delivery is never repeated. |
 | Withhold permission in a test using a fake AI provider | The provider receives no input. |
 | Make a local AI step unavailable with an external workflow default | Without an authorized fallback, no input leaves the machine. A permitted fallback records its attempt in the same run. |
 | Simulate a failed publication and an uncertain handoff | Safe retries reuse the artifact. Unresolved uncertainty stops further attempts when duplication is possible. |
 | Review a generated brief against its sources | The overview stands on its own, explanations reflect the articles and the links open the original sources. |
-| Run the real integration trial with the Mac off and an online, locked iPhone | Verify remote publication and unattended note creation with working links and no duplicates. Verify this separately from the publication status shown by Cadence. |
+| Generate and verify publication on the Mac, then turn it off before pickup | Follow the [device checks](../apple-notes.md#acceptance-checks-on-the-device) with an online, locked iPhone. Verify unattended note creation, working links, three-day backlog pickup and no duplicates on replay. |
 
 Routine tests use isolated data and fake providers. They run offline
 and never send real notifications. The iPhone delivery path still needs

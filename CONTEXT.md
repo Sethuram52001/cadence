@@ -14,9 +14,9 @@ Cadence helps people automate recurring activities and delegate one-off requests
 
 ### Execution
 
-- **Runner** — The process that executes workflow steps. A persistent local **daemon** handles manual and scheduled work on the Mac. An on-demand job handles remote work.
+- **Runner** — The process that executes workflow steps. For the daily brief, local n8n coordinates a Python worker run by the Mac **daemon**.
 - **Run** — One execution of a workflow for a single request or trigger, including its retries. A run begins when execution starts.
-- **Run history** — The authoritative record of local and remote executions in Supabase PostgreSQL, including outcomes, attempts, deliveries and references to saved artifacts.
+- **Run history** — The authoritative record of manual and scheduled executions in Supabase PostgreSQL, including outcomes, attempts, deliveries and references to saved artifacts.
 - **Attempt** — One try at an operation within a run.
 - **Retry** — Another attempt at unfinished work in the same run. A user initiates a **manual retry**. Cadence initiates an **automatic retry**.
 - **Rerun** — A fresh execution of the workflow that starts a new run.
@@ -25,7 +25,7 @@ Cadence helps people automate recurring activities and delegate one-off requests
 
 - **Schedule** — A rule for when to start a workflow.
 - **Local schedule** — A schedule the Mac owns. On startup or wake, the Mac checks for eligible overdue work. Execution requires access to Supabase.
-- **Remote schedule** — A schedule that must run independently of the Mac. Waking the Mac does not trigger local catch-up for it.
+- **Remote schedule** (deferred) — A schedule that must run independently of the Mac. Waking the Mac does not trigger local catch-up for it.
 - **Scheduled occurrence** — One instance of a schedule, such as Monday's 8 AM reminder. Each occurrence has at most one run.
 - **Manual run** — A run the user starts directly. **Run now** starts an independent run. **Run early** starts the run for an upcoming occurrence the user explicitly selects.
 - **Scheduled time** — The time a schedule specifies for a workflow to start.

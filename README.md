@@ -30,7 +30,9 @@ See [Mac setup and controls](docs/unattended.md) and
 [Apple Notes pickup](docs/apple-notes.md).
 
 The [Temporal experiment](docs/temporal-integration.md) and
-[on-demand job](docs/daily-job.md) are separate execution paths.
+[on-demand job](docs/daily-job.md) are separate execution paths. Remote scheduling is deferred. The Mac
+must be awake and logged in for on-time generation. The iPhone can pick
+up previously published briefs independently.
 
 ## Product and architecture
 

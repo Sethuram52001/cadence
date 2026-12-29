@@ -5,16 +5,18 @@ and the later proposal to buffer writes locally during outages.
 
 ## Context
 
-The Mac and remote jobs need one history of runs and attempts. The MVP
-assumes database connectivity for both runners. The iPhone only needs
+Manual and scheduled work share one history of runs and attempts.
+[Local n8n](0005-local-n8n.md) requires database connectivity on the Mac. The iPhone only needs
 published briefs.
 
 ## Decision
 
-Both runners require Supabase PostgreSQL, the sole source of run history.
-The CLI reads it directly and identifies where each run executed. The Mac
-can still save briefs as local files. Published briefs go to private
-Supabase Storage.
+Cadence requires Supabase PostgreSQL, the sole source of run history.
+The n8n Executions dashboard is the MVP interface for inspecting workflow
+progress. Cadence’s persisted run and step records capture execution and
+delivery state, including when an n8n execution is interrupted. A dedicated
+CLI history view is deferred. The Mac can save briefs as local files.
+Published briefs go to private Supabase Storage.
 
 If the database is unreachable at startup, fail the request before
 executing workflow steps. If a required database operation fails during
