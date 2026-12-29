@@ -10,20 +10,25 @@ from .execution import UncertainDelivery
 from .guardrails import decode_document
 
 
+def _brief_filename(run_id: str) -> str:
+    return sha256(run_id.encode()).hexdigest() + ".md"
+
+
+def brief_artifact_path(root: Path, run_id: str) -> Path:
+    return root / "artifacts" / _brief_filename(run_id)
+
+
 class BriefArtifacts:
     def __init__(self, root: Path, source: Path, workflow_id: str):
         self.root = root.resolve()
         self.source = source
         self.workflow_id = workflow_id
 
-    def _name(self, key: str) -> str:
-        return sha256(key.encode()).hexdigest() + ".md"
-
     def _artifact(self, key: str) -> Path:
-        return self.root / "artifacts" / self._name(key)
+        return brief_artifact_path(self.root, key)
 
     def _publication(self, key: str) -> Path:
-        return self.root / "published" / self._name(key)
+        return self.root / "published" / _brief_filename(key)
 
     def generate(self, run_id: str, *, cutoff: datetime | None = None) -> str:
         data = decode_document(self.source.read_text(encoding="utf-8"))

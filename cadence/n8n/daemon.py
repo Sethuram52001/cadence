@@ -70,25 +70,25 @@ def ensure_editor(params):
 
 
 def serve(home, params):
-    from .keychain import credentials
-    from .supabase import main
     first = date.fromisoformat((home / "first-day").read_text())
+    (home / "ready-pid").unlink(missing_ok=True)
     ensure_editor(params)
 
     def execute(slot, catch_up):
         print(datetime.now(ZONE).isoformat(), "Scheduled", slot.id, "catch-up", catch_up)
+        # Import run code in a fresh interpreter on each dispatch. A loaded
+        # LaunchAgent can outlive changes to the Python files in this checkout.
+        command = [sys.executable, "-u", "-m", "cadence.n8n.daemon",
+                   "run-scheduled", slot.scheduled_at.isoformat()]
         if catch_up:
+            command.append("--catch-up")
             if previous is not None:
-                ensure_editor(params)
-            # Allow an on-time native trigger to finish enqueuing after wake.
-            delay = (slot.scheduled_at - datetime.now(ZONE)).total_seconds() + 25
-            if delay > 0:
-                sleep(delay)
-        worker, key, publisher = credentials(params["project"])
-        main(None, worker, key, publisher, scheduled=slot, catch_up=catch_up)
+                command.append("--ensure-editor")
+        subprocess.run(command, check=True)
 
     previous = None
     last_day = None
+    (home / "ready-pid").write_text(str(os.getpid()))
     print("Cadence ready | 08:00 Asia/Kolkata | first eligible date", first)
     while True:
         now = datetime.now(ZONE)
@@ -98,10 +98,51 @@ def serve(home, params):
             last_day = now.date()
             try:
                 dispatch(home, now, first, waking, execute)
+            except subprocess.CalledProcessError as error:
+                print(now.isoformat(), "Daily run exited", error.returncode,
+                      "Review the earlier worker log and n8n Executions.")
             except (Exception, SystemExit) as error:
-                print(now.isoformat(), "Daily run stopped", type(error).__name__, "Review n8n history.")
+                print(now.isoformat(), "Daily dispatch stopped", type(error).__name__,
+                      "Check the checkout and daily launch marker.")
         previous = now
         sleep(10)
+
+
+def run_scheduled(scheduled_at, catch_up, start_editor):
+    from .keychain import credentials
+    from .supabase import HOME, main
+
+    try:
+        params = json.loads((HOME / "connection.json").read_text())
+        if (HOME / "installed").read_text() != params["project"] or not (HOME / "deployed").exists():
+            raise ValueError("Deployment incomplete")
+        first = date.fromisoformat((HOME / "first-day").read_text())
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        raise SystemExit(f"Scheduled worker setup unavailable ({type(error).__name__}). "
+                         "Check the local Supabase deployment and first-day file.") from None
+    slot = due_slot(datetime.now(ZONE), AT, first)
+    if slot is None or slot.scheduled_at != scheduled_at:
+        raise SystemExit("Scheduled request is outside the eligible occurrence.")
+    marker = HOME / f"{scheduled_at.astimezone(ZONE).date()}.started"
+    if not marker.is_file() or marker.read_text() != slot.id:
+        raise SystemExit("Scheduled request does not match its daily launch marker.")
+    if start_editor:
+        try:
+            ensure_editor(params)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            raise SystemExit(f"Could not ready local n8n ({type(error).__name__}). "
+                             "Check Docker Desktop and run daemon health.") from None
+    if catch_up:
+        # Allow an on-time native trigger to finish enqueuing after wake.
+        delay = (slot.scheduled_at - datetime.now(ZONE)).total_seconds() + 25
+        if delay > 0:
+            sleep(delay)
+    try:
+        worker, key, publisher = credentials(params["project"])
+    except Exception as error:
+        raise SystemExit(f"Worker credentials unavailable ({type(error).__name__}). "
+                         "Check the login Keychain or run daemon credentials.") from None
+    main(None, worker, key, publisher, scheduled=slot, catch_up=catch_up)
 
 
 def configure(project, values, verify, credentials):
@@ -175,8 +216,31 @@ def control(action):
 def cli():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("install", "start", "stop", "disable", "status",
-                                           "credentials", "serve"))
-    control(parser.parse_args().action)
+                                           "credentials", "serve", "health", "run-scheduled"))
+    parser.add_argument("scheduled_at", nargs="?", type=datetime.fromisoformat)
+    parser.add_argument("--catch-up", action="store_true")
+    parser.add_argument("--ensure-editor", action="store_true")
+    args = parser.parse_args()
+    action = args.action
+    if action == "run-scheduled":
+        if args.scheduled_at is None or args.scheduled_at.utcoffset() is None:
+            parser.error("run-scheduled requires a scheduled instant with its time zone")
+    elif args.scheduled_at is not None or args.catch_up or args.ensure_editor:
+        parser.error("scheduled arguments require run-scheduled")
+    if action == "health":
+        from .health import report_health
+        raise SystemExit(report_health())
+    try:
+        if action == "run-scheduled":
+            return run_scheduled(args.scheduled_at, args.catch_up, args.ensure_editor)
+        control(action)
+    except ImportError as error:
+        name = error.name or ""
+        module = f" ({name})" if name.startswith("cadence.") and all(
+            part.isidentifier() for part in name.split(".")) else ""
+        print(f"Cadence could not load a required module{module}. "
+              "Check that the checkout and virtual environment match, then run daemon health.")
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

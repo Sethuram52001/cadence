@@ -1,5 +1,6 @@
 """One scheduled or CLI-triggered local n8n brief using Supabase for the queue, history and delivery."""
 
+import fcntl
 import http.client
 import json
 import os
@@ -9,7 +10,7 @@ import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, time as midnight
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from cadence.execution import ExecutionEngine, Occurrence, Run
@@ -19,10 +20,13 @@ from cadence.notes import BriefDestination, SupabaseStorage
 from cadence.pool import _article_id, freeze
 from cadence.artifacts import BriefArtifacts
 from .callbacks import notify
+from .drafts import read_draft, save_receipt
 
 
 ZONE = ZoneInfo("Asia/Kolkata")
 PORT = 15680
+# Must match the live action wait in n8n/workflows.ts.
+WORKFLOW_WAIT = timedelta(seconds=600)
 
 
 def _trigger(run_id):
@@ -107,8 +111,19 @@ def _snapshot(config, cutoff, target):
 
 def run(config_path: Path, work: Path, dsn: str, storage: SupabaseStorage, *,
         resume_id: str | None = None, scheduled: Occurrence | None = None,
-        catch_up=False) -> Path:
+        catch_up=False, child_terminated=None) -> Path:
     """Run a single live daily brief. Return the local draft after verified delivery."""
+    work.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (work / ".worker.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Another Cadence worker is active. Wait before retrying.") from None
+        return _run(config_path, work, dsn, storage, resume_id=resume_id, scheduled=scheduled,
+                    catch_up=catch_up, child_terminated=child_terminated)
+
+
+def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, child_terminated):
     os.environ.setdefault("CADENCE_CODEX_HOME", str(Path.home() / ".codex"))
     if not shutil.which("codex") or not (Path(os.environ["CADENCE_CODEX_HOME"]) / "auth.json").is_file():
         raise RuntimeError("Check the local Codex login")
@@ -122,6 +137,11 @@ def run(config_path: Path, work: Path, dsn: str, storage: SupabaseStorage, *,
                       or scheduled.scheduled_at.astimezone(ZONE).date() != day
                       or scheduled.scheduled_at > datetime.now(UTC)):
         raise ValueError("Invalid scheduled occurrence")
+    if child_terminated is not None and (not scheduled or catch_up):
+        raise ValueError("Recovery requires an explicit scheduled occurrence")
+    recovery_request = work / f".retry-{day}"
+    if scheduled and child_terminated is None and recovery_request.exists():
+        raise RuntimeError("An explicit recovery request exists. Inspect n8n before resuming.")
     import psycopg
     from cadence.postgres_history import PostgresHistory
 
@@ -141,9 +161,25 @@ def run(config_path: Path, work: Path, dsn: str, storage: SupabaseStorage, *,
         raise RuntimeError(f"Storage preflight failed (HTTP {status})")
 
     run_id = f"daily-{day}" if scheduled else resume_id or str(uuid4())
+    if child_terminated is not None:
+        from .retry_unclaimed import verify_expired_ingest
+
+        if recovery_request.exists():
+            previous_id = recovery_request.read_text().strip()
+            if not previous_id:
+                raise RuntimeError("The last recovery request ID is missing. Review n8n Executions.")
+            try:
+                prior_uuid = UUID(previous_id)
+                if prior_uuid.version != 4 or str(prior_uuid) != previous_id:
+                    raise ValueError
+            except ValueError:
+                raise RuntimeError("The last recovery request ID is invalid. Review n8n Executions.") from None
+        else:
+            previous_id = run_id
+        with psycopg.connect(dsn, autocommit=True, prepare_threshold=None) as queue:
+            verify_expired_ingest(queue, previous_id, child_terminated, now=datetime.now(UTC))
+        run_id = str(uuid4())
     folder = work.resolve() / run_id
-    if not resume_id:
-        folder.mkdir(mode=0o700, parents=True)
     source = folder / "articles.json"
     files = BriefArtifacts(folder, source, workflow)
     draft = None
@@ -156,6 +192,7 @@ def run(config_path: Path, work: Path, dsn: str, storage: SupabaseStorage, *,
     with psycopg.connect(dsn, autocommit=True, prepare_threshold=None) as queue:
         print(f"Starting {occurrence.id} | n8n request {run_id} | gpt-6-luna", flush=True)
         actions = ("ingest", "generate", "publish")
+        trigger = not scheduled or child_terminated is not None
         if resume_id:
             rows = queue.execute(
                 "SELECT step, attempt, status, artifact FROM cadence.steps "
@@ -171,15 +208,27 @@ def run(config_path: Path, work: Path, dsn: str, storage: SupabaseStorage, *,
             claimed = existing
             reference = str(source)
             actions = actions[1:]
+            trigger = False
             print("Resuming queued generation from the saved feed snapshot.", flush=True)
-        elif scheduled:
-            # n8n normally enqueues the first action. Only startup/wake can
-            # supply a missed trigger, and only before any attempt exists.
-            if catch_up and not queue.execute(
-                "SELECT 1 FROM cadence.steps WHERE run_id=%s LIMIT 1", (run_id,)
-            ).fetchone():
-                _trigger(run_id)
-        else:
+        elif scheduled and child_terminated is None:
+            ingest = queue.execute(
+                "SELECT status, enqueued_at FROM cadence.steps "
+                "WHERE run_id = %s AND step = 'ingest' AND attempt = 1",
+                (run_id,),
+            ).fetchone()
+            if ingest and ingest[0] == "queued" and datetime.now(UTC) - ingest[1] >= WORKFLOW_WAIT:
+                raise RuntimeError("The queued ingest is past the n8n wait window. "
+                                   "Inspect n8n and use retry_unclaimed if eligible.")
+            # Startup/wake can supply a missed trigger only if n8n has not queued ingest.
+            trigger = catch_up and not ingest
+        if not resume_id:
+            folder.mkdir(mode=0o700, parents=True)
+        if child_terminated is not None:
+            # Persist the request first. A lost webhook acknowledgement may still have enqueued work.
+            pending_request = recovery_request.with_suffix(".pending")
+            pending_request.write_text(run_id + "\n")
+            pending_request.replace(recovery_request)
+        if trigger:
             _trigger(run_id)
         for expected in actions:
             request, step, attempt, scenario, callback, prior = _claim(queue, run_id)
@@ -210,14 +259,18 @@ def run(config_path: Path, work: Path, dsn: str, storage: SupabaseStorage, *,
                     cutoff = occurrence.scheduled_at if scheduled else claimed.started_at
                     reference = files.generate(occurrence.id, cutoff=cutoff)
                     draft = Path(reference)
+                    save_receipt(draft)
                     history.update(claimed, replace(claimed, status="ready", artifact=reference))
                 else:
-                    destination = BriefDestination(storage, day, draft.read_bytes(), confirmed_absent=False)
-                    engine = ExecutionEngine(history, files.generate, clock=lambda: datetime.now(UTC))
-                    published = engine.deliver(occurrence.id, destination, on_failure=record_failure)
-                    if (published.status != "published" or published.delivery_attempts != 1
-                            or history.read(occurrence.id) != published):
-                        raise RuntimeError("Unexpected publication history")
+                    with history.publication_lock(occurrence.id, wait=True):
+                        content, verified = read_draft(draft)
+                        if not verified:
+                            raise ValueError("Saved brief has no integrity receipt")
+                        destination = BriefDestination(storage, day, content, confirmed_absent=False)
+                        engine = ExecutionEngine(history, files.generate, clock=lambda: datetime.now(UTC))
+                        published = engine.deliver(occurrence.id, destination, on_failure=record_failure)
+                        if published.status != "published" or history.read(occurrence.id) != published:
+                            raise RuntimeError("Unexpected publication history")
             except Exception as error:
                 print(f"Stopped at {step} ({type(error).__name__})", flush=True)
                 if claimed and step != "publish" and history.read(occurrence.id) == claimed:

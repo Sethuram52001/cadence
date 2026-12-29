@@ -4,7 +4,7 @@ from contextlib import contextmanager
 
 import psycopg
 
-from .execution import HistoryUnavailable, Run
+from .execution import HistoryUnavailable, PublicationInProgress, Run
 
 
 class PostgresHistory:
@@ -30,6 +30,26 @@ class PostgresHistory:
                  run.status, run.delivery_attempts),
             )
             return result.rowcount == 1
+
+    @contextmanager
+    def publication_lock(self, run_id: str, *, wait: bool = False):
+        """Serialize publication with recovery across worker processes."""
+        key = "cadence:publication:" + run_id
+        with self._connect() as connection:
+            if wait:
+                # One recovery can make four bounded Storage requests.
+                connection.execute("SET LOCAL lock_timeout = '95s'")
+                try:
+                    connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
+                except psycopg.errors.LockNotAvailable:
+                    raise PublicationInProgress("Publication is already in progress") from None
+            else:
+                locked, = connection.execute(
+                    "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))", (key,)
+                ).fetchone()
+                if not locked:
+                    raise PublicationInProgress("Publication is already in progress")
+            yield
 
     def read(self, run_id: str) -> Run:
         with self._connect() as connection:
