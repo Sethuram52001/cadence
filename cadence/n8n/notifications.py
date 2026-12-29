@@ -3,6 +3,11 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
+from hashlib import sha256
+import json
+from pathlib import Path
+import subprocess
+import sys
 from typing import Protocol
 
 
@@ -12,6 +17,7 @@ class Outcome(StrEnum):
     RETRIES_EXHAUSTED = "retries_exhausted"
     PARTIAL_SUCCESS = "partial_success"
     DELIVERY_UNCERTAIN = "delivery_uncertain"
+    INTERVENTION_REQUIRED = "intervention_required"
 
 
 class Receipt(StrEnum):
@@ -47,6 +53,9 @@ _ALERT_DETAILS = {
     Outcome.DELIVERY_UNCERTAIN: (
         "Delivery is uncertain. Check the persisted run and Storage before attempting recovery."
     ),
+    Outcome.INTERVENTION_REQUIRED: (
+        "Inspect the execution in n8n and check the Cadence worker log before retrying."
+    ),
 }
 
 
@@ -74,3 +83,42 @@ def report_failure(
         return Receipt.UNCERTAIN
     receipts.mark_sent(incident)
     return Receipt.SENT
+
+
+class LocalReceipts:
+    def __init__(self, root: Path):
+        self.root = root
+
+    def _path(self, incident):
+        return self.root / sha256(json.dumps(incident).encode()).hexdigest()
+
+    def claim(self, incident):
+        path = self._path(incident)
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            return Receipt.SENT if (path / "sent").is_file() else Receipt.UNCERTAIN
+        return None
+
+    def mark_sent(self, incident):
+        (self._path(incident) / "sent").touch(mode=0o600)
+
+
+def _notify_mac(message):
+    script = ('on run argv\n'
+              'display notification (item 1 of argv) with title "Cadence"\n'
+              'end run')
+    subprocess.run(["/usr/bin/osascript", "-e", script, message], check=True,
+                   capture_output=True, timeout=10)
+
+
+def local_reporter(home: Path, *, send=None):
+    if not (home / "notifications.enabled").is_file():
+        return None
+    if send is None:
+        if sys.platform != "darwin":
+            return None
+        send = _notify_mac
+    receipts = LocalReceipts(home / "alert-receipts")
+    return lambda event: report_failure(event, receipts, send)
