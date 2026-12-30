@@ -36,8 +36,8 @@ after the updated worker starts. The checks leave the stack running as
 found. Codex authentication is verified during a real run. Storage access
 can be verified by reading a recent published brief.
 
-The n8n schedule triggers ingest, generation through Luna and private Storage
-publication. The Mac must be logged in with network and Keychain access.
+The n8n schedule triggers ingest, generation and private Storage publication.
+The Mac must be logged in with network and Keychain access.
 The LaunchAgent starts a fresh Python process for each scheduled run.
 Update the checkout between runs. Restart an already loaded LaunchAgent
 between runs to pick up changes to the scheduler itself. For the wake
@@ -130,9 +130,19 @@ for failures before it starts processing the execution.
 
 ## Configure a fallback model
 
-Optionally add a top-level `fallback_provider` object to the private feed
-configuration at `.cadence/autonomous-trial/feeds.json`. For example,
-configure an installed and approved local Ollama model.
+Each scheduled brief requires one primary provider in its feed configuration.
+The worker checks for explicit authorization before starting the run. For
+example, the daily configuration at `.cadence/autonomous-trial/feeds.json`
+can authorize Luna with this entry.
+
+```json
+{
+  "providers": [{"kind": "codex", "model": "gpt-6-luna", "authorized": true}]
+}
+```
+
+To enable a fallback, add a top-level `fallback_provider` object to the same
+configuration. For example, use an installed and approved local Ollama model.
 
 ```json
 {
@@ -150,8 +160,7 @@ on the Ollama server at port 11434.
 Set `workflow.corrective_retries` to `1` to allow one correction of
 invalid model output. The local `cadence-summarizer:16k` trial used this
 setting to produce a validated five-story brief.
-With no fallback configured, the worker uses Luna. With a fallback
-configured, a generation transport failure can start one fresh generation
+With a fallback configured, a generation transport failure can start one fresh generation
 attempt using the same article snapshot. The attempts share the workflow's
 call budget. The primary gets up to four minutes. A fallback over Ollama
 gets the rest of a 25-minute generation budget and up to 20 minutes per

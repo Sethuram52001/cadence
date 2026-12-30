@@ -14,8 +14,9 @@ npm --prefix n8n run build -- "$PWD/build/n8n" --scheduled
 ```
 
 The output contains the parent in `main.json` and child in `step.json`.
-Use `--scheduled` for the daily schedule and CLI, `--live` for the CLI alone,
-or `--sandbox` for the [isolated development stack](../docs/n8n-sandbox.md).
+Use `--scheduled` for the daily schedule and CLI, `--weekly` for the weekly
+parent triggered by the Mac worker, `--live` for the daily CLI alone, or
+`--sandbox` for the [isolated development stack](../docs/n8n-sandbox.md).
 
 For an existing Supabase setup, use `python -m cadence.n8n.daemon status`
 to check the [Mac worker](../docs/unattended.md). The manual command
