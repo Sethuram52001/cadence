@@ -62,6 +62,10 @@ The daily brief runs at 08:00 Asia/Kolkata. On-time execution requires
 a logged-in, awake Mac with network, Keychain and Supabase access. On
 startup or wake, check today's occurrence only. If the Mac wakes at noon
 after missing 8 AM, start the eligible brief once. Skip earlier days.
+Request idle sleep protection while the scheduled brief runs. If sleep
+interrupts the handoff after generation, resume only the unclaimed first
+publication for that occurrence using its verified draft. Reconcile an
+exact Storage match without uploading. Leave uncertain deliveries for review.
 If pickup already ran, Shortcuts can retrieve the late publication on
 its next run.
 
