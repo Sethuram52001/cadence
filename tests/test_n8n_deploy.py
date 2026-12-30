@@ -38,3 +38,16 @@ class RefreshWorkflowTests(unittest.TestCase):
                     self.assertEqual(events, ["--id=cadenceLiveStep", "restart"])
                 else:
                     self.assertEqual(events, ["--id=cadenceLiveStep", "--id=cadenceLiveMain", "restart"])
+
+    def test_weekly_parent_is_imported_only_when_enabled_and_uses_the_existing_child(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            settings = {"host": "database.invalid", "sslrootcert": "example-ca"}
+            with patch.object(supabase, "HOME", home), patch("subprocess.run") as command:
+                supabase.deploy("example", settings, update_schedule=True, include_weekly=True)
+            commands = [call.args[0] for call in command.call_args_list]
+            self.assertEqual([args[-1] for args in commands if "publish:workflow" in args], [
+                "--id=cadenceLiveStep", "--id=cadenceLiveMain", "--id=cadenceWeeklyMain",
+            ])
+            imports = [args[args.index("-v") + 1] for args in commands if "import:workflow" in args]
+            self.assertTrue(imports[-1].startswith(str(home / "weekly/main.json") + ":"))

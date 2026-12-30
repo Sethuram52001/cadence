@@ -4,6 +4,11 @@ from unittest.mock import Mock
 
 from cadence.n8n.worker import PORT
 
+FEED_CONFIG = (
+    '{"workflow":{"id":"daily-tech-brief"},'
+    '"providers":[{"kind":"codex","model":"gpt-6-luna","authorized":true}]}'
+)
+
 NOW = datetime(2026, 12, 29, 3, tzinfo=UTC)
 CALLBACK = f"http://127.0.0.1:{PORT}/webhook-waiting/17/attempt-1?signature=" + "a" * 64
 
@@ -55,7 +60,7 @@ class WorkerRetryTests(unittest.TestCase):
             home = Path(folder)
             (home / "auth.json").touch()
             config = home / "feeds.json"
-            config.write_text('{"workflow":{"id":"daily-tech-brief"}}')
+            config.write_text(FEED_CONFIG)
             work = home / "work"
             slot = Occurrence("daily-tech-brief", NOW - timedelta(minutes=30))
             history = Mock()
@@ -137,7 +142,7 @@ class WorkerRetryTests(unittest.TestCase):
                 home = Path(folder)
                 (home / "auth.json").touch()
                 config = home / "feeds.json"
-                config.write_text('{"workflow":{"id":"daily-tech-brief"}}')
+                config.write_text(FEED_CONFIG)
                 slot = Occurrence("daily-tech-brief", NOW - timedelta(minutes=30))
                 history = Mock()
                 history.read.side_effect = KeyError

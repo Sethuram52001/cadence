@@ -34,16 +34,20 @@ def verify_expired_ingest(queue, request_id, child_terminated, *, now):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args(argv)
+    from cadence.editions import DAILY, WEEKLY
 
-    from .daemon import AT, ZONE, due_slot
+    parser.add_argument("--edition", choices=(DAILY.prefix, WEEKLY.prefix), default=DAILY.prefix)
+    args = parser.parse_args(argv)
+    edition = WEEKLY if args.edition == WEEKLY.prefix else DAILY
+
+    from .daemon import AT, ZONE, due_slot, first_day_path
     from .keychain import credentials
     from .supabase import HOME, main as run_setup
 
     try:
         params = json.loads((HOME / "connection.json").read_text())
-        first_day = date.fromisoformat((HOME / "first-day").read_text())
-        slot = due_slot(datetime.now(ZONE), AT, first_day)
+        first_day = date.fromisoformat(first_day_path(HOME, edition).read_text())
+        slot = due_slot(datetime.now(ZONE), AT, first_day, edition=edition)
         if slot is None:
             print("There is no eligible scheduled occurrence today.", file=sys.stderr)
             return 1

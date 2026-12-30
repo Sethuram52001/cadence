@@ -140,3 +140,30 @@ test('terminal, pending, or missing results do not retry or report success', () 
     assert.match(result.message, new RegExp(status ?? 'missing'));
   }
 });
+
+test('weekly CLI starts a distinct Saturday occurrence on the same action workflow', () => {
+  const [main, child] = definitions('weekly');
+  const [, dailyChild] = definitions('scheduled');
+  assert.equal(main.id, 'cadenceWeeklyMain');
+  assert.equal(child.id, 'cadenceLiveStep');
+  const graph = ({ nodes, ...definition }) => ({
+    ...definition, nodes: nodes.map(({ id, ...node }) => node),
+  });
+  assert.deepEqual(graph(child), graph(dailyChild));
+  const hook = main.nodes.find(n => n.type.endsWith('.webhook'));
+  assert.equal(hook.parameters.path, 'cadence-weekly');
+  for (const step of ['ingest', 'generate', 'publish']) {
+    assert.equal(main.nodes.find(n => n.name === step).parameters.workflowId.value, child.id);
+  }
+  const code = main.nodes.find(n => n.name === 'Run identity').parameters.jsCode;
+  const run = new Function('$input', '$now', '$execution', code);
+  const identify = (run_id, weekday = 6) => run(
+    { first: () => ({ json: { body: { run_id } } }) },
+    { setZone: () => ({ weekday, toISODate: () => '2027-01-02' }) },
+    { mode: 'production' },
+  )[0].json.run_id;
+  assert.equal(identify('weekly-2027-01-02'), 'weekly-2027-01-02');
+  assert.throws(() => identify('weekly-2027-01-02', 5));
+  assert.throws(() => identify('daily-2027-01-02'));
+  assert.throws(() => identify('weekly-2026-12-26'));
+});
