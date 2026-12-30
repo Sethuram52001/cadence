@@ -3,8 +3,8 @@ import { join } from 'node:path';
 import { definitions } from './workflows.ts';
 
 const [destination, flag] = process.argv.slice(2);
-if (!destination || process.argv.length !== 4 || !['--live', '--scheduled', '--sandbox'].includes(flag)) {
-  throw new Error('Usage: npm run build -- OUTPUT_DIRECTORY (--live | --scheduled | --sandbox)');
+if (!destination || process.argv.length !== 4 || !['--live', '--scheduled', '--weekly', '--sandbox'].includes(flag)) {
+  throw new Error('Usage: npm run build -- OUTPUT_DIRECTORY (--live | --scheduled | --weekly | --sandbox)');
 }
 const [main, step] = definitions(flag.slice(2), Number(process.env.CADENCE_TRIAL_WAIT_SECONDS ?? 10));
 await mkdir(destination, { recursive: true });

@@ -153,3 +153,11 @@ class IngestionTest(unittest.TestCase):
             with self.assertRaises(ValueError) as failure:
                 collect(self.config, self.now)
             self.assertNotIsInstance(failure.exception, TransientFeedError)
+
+    def test_weekly_collection_keeps_pieces_from_earlier_in_the_week(self):
+        self.config["workflow"]["id"] = "weekly-engineering-reads"
+        feed = rss(post(1), post(8, "").replace("08:00:00", "08:00:01"))
+        data = collect(self.config, self.now, fetch=lambda _: feed)
+        articles, counts = freeze(data)
+        self.assertEqual(counts, {"Lab": 1})
+        self.assertEqual(articles[0]["published"], "2025-01-01T08:00:00+00:00")

@@ -41,26 +41,52 @@ async function pickup() {
   settings.refresh = session.refresh_token
   Keychain.set(slot, JSON.stringify(settings))
   if (Keychain.get(slot) !== JSON.stringify(settings)) throw new Error()
-  const rows = []
-  for (let offset = 0; ; offset += 50) {
-    stage = "list"
-    const page = JSON.parse(await request(settings, "/storage/v1/object/list/cadence-briefs",
-      {prefix:"daily", limit:50, offset, sortBy:{column:"name", order:"asc"}}, session.access_token))
-    if (!Array.isArray(page) || page.length > 50) throw new Error()
-    rows.push(...page)
-    if (page.length < 50) break
+  const editions = [
+    {prefix: "daily", heading: "Technology Brief"},
+    {prefix: "weekly", heading: "Weekly Engineering Reads"}
+  ]
+  const warnings = new Set()
+  const missing = []
+  for (const {prefix, heading} of editions) {
+    try {
+      for (let offset = 0; ; offset += 50) {
+        stage = "list " + prefix
+        const page = JSON.parse(await request(settings, "/storage/v1/object/list/cadence-briefs",
+          {prefix, limit:50, offset, sortBy:{column:"name", order:"asc"}}, session.access_token))
+        if (!Array.isArray(page) || page.length > 50) throw new Error()
+        for (const {name, id} of page) {
+          if (!id || !/^\d{4}-\d{2}-\d{2}\.md$/.test(name)) continue
+          const title = heading + " " + name.slice(0, -3)
+          if (existing.has(title)) continue
+          existing.add(title)
+          missing.push({prefix, heading, name, title})
+        }
+        if (page.length < 50) break
+      }
+    } catch {
+      warnings.add(stage)
+    }
   }
+  missing.sort((a, b) => a.name.localeCompare(b.name))
   const briefs = []
-  for (const {name, id} of rows) {
-    if (!id || !/^\d{4}-\d{2}-\d{2}\.md$/.test(name)) continue
-    const title = "Technology Brief " + name.slice(0, -3)
-    if (existing.has(title)) continue
-    existing.add(title)
-    stage = "download"
-    const brief = await request(settings, "/storage/v1/object/authenticated/cadence-briefs/daily/" + name,
-                                null, session.access_token)
-    if (!brief.startsWith("# Technology Brief\n")) throw new Error()
-    briefs.push(brief.replace(/^# Technology Brief/, title))
+  for (const {prefix, heading, name, title} of missing) {
+    try {
+      stage = "download " + prefix
+      const brief = await request(settings,
+        "/storage/v1/object/authenticated/cadence-briefs/" + prefix + "/" + name,
+        null, session.access_token)
+      const header = "# " + heading
+      if (!brief.startsWith(header + "\n")) throw new Error()
+      briefs.push(title + brief.slice(header.length))
+    } catch {
+      warnings.add(stage)
+    }
+  }
+  if (warnings.size) {
+    stage = [...warnings].join(", ")
+    if (!briefs.length) throw new Error()
+    console.log("Cadence incomplete during " + stage)
+    return {briefs, warnings: [...warnings]}
   }
   return {briefs}
 }

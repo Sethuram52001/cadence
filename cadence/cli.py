@@ -8,7 +8,8 @@ from pathlib import Path
 
 from . import codex, compatible, fake, ollama
 from .batching import minimum_calls
-from .brief import make_request
+from .brief import make_request, render
+from .editions import DAILY, WEEKLY, edition_for, story_target
 from .evaluation import evaluate, prepare
 from .guardrails import CallBudget, Policy, Provider, ProviderUnavailable, check_input, decode_document
 from .pool import freeze
@@ -52,7 +53,8 @@ def compare(data, output, adapters, review, *, emit_brief=True, time_limit=None,
     articles, coverage = freeze(data)
     review.update(cutoff=data["cutoff"], coverage=coverage)
     print(json.dumps({"coverage": coverage}), file=sys.stderr)
-    providers, request = settings(data, adapters, articles)
+    edition = edition_for(data["workflow"]["id"])
+    providers, request = settings(data, adapters, articles, edition=edition)
     fallback = data.get("fallback_provider")
     if fallback is not None and len(providers) != 1:
         raise ValueError("A fallback requires exactly one primary provider")
@@ -69,6 +71,13 @@ def compare(data, output, adapters, review, *, emit_brief=True, time_limit=None,
             provider["structured_output"] = codex.output_mode(provider.get("structured_output"))
         return prepare(provider, request, retries)
 
+    if edition == WEEKLY and not articles:
+        brief = render([], [], edition=edition)
+        (output / "weekly.md").write_bytes(brief.encode())
+        if emit_brief:
+            sys.stdout.write(brief)
+        return
+
     plans = [plan_provider(provider) for provider in providers]
     budget.require(sum(minimum_calls(steps) for _, steps in plans))
     attempts = review["attempts"]
@@ -82,7 +91,7 @@ def compare(data, output, adapters, review, *, emit_brief=True, time_limit=None,
         attempts.append(attempt)
         try:
             brief = evaluate(provider, adapters[kind], request, attempt, plan, retries, budget,
-                             deadline=deadline)
+                             deadline=deadline, edition=edition)
             filename = f"{kind}.md" if len(providers) == 1 else f"{index}-{kind}.md"
             (output / filename).write_bytes(brief.encode())
             if emit_brief:
@@ -109,17 +118,20 @@ def compare(data, output, adapters, review, *, emit_brief=True, time_limit=None,
     summarize(review)
 
 
-def settings(data, adapters, articles):
+def settings(data, adapters, articles, *, edition=DAILY):
     providers = data.get("providers")
     if not isinstance(providers, list) or len(providers) not in (1, 2):
         raise ValueError("Choose one or two providers")
     validated = [provider_settings(provider, adapters) for provider in providers]
-    shared = data.get("shared", {})
-    if not isinstance(shared, dict):
-        raise ValueError("Invalid shared settings")
-    count = data["workflow"].get("count", shared.get("count"))
-    if type(count) is not int or not 1 <= count <= len(articles):
-        raise ValueError("Invalid article count for eligible pool")
+    if edition == WEEKLY:
+        count = story_target(data, len(articles))
+    else:
+        shared = data.get("shared", {})
+        if not isinstance(shared, dict):
+            raise ValueError("Invalid shared settings")
+        count = data["workflow"].get("count", shared.get("count"))
+        if type(count) is not int or not 1 <= count <= len(articles):
+            raise ValueError("Invalid article count for eligible pool")
     request = make_request(data["workflow"], articles, count)
     if len(providers) == 2 and len(articles) <= max(5, count):
         raise ValueError("Comparison requires more eligible articles than the selection count")

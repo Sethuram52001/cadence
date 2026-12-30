@@ -15,6 +15,7 @@ import time
 import psycopg
 from psycopg import sql
 
+from cadence.editions import DAILY, WEEKLY, edition_for
 from cadence.notes import SupabaseStorage
 from .notifications import local_reporter
 from .worker import run
@@ -70,7 +71,7 @@ def install(admin, project, settings):
     print("Supabase migration committed.", flush=True)
 
 
-def deploy(project, settings, *, update_schedule=False):
+def deploy(project, settings, *, update_schedule=False, include_weekly=False):
     env = dict(os.environ, CADENCE_PROJECT=project, CADENCE_POOLER=settings['host'],
                CADENCE_N8N_HOME=str(HOME), CADENCE_CA=settings['sslrootcert'])
     def compose(*args):
@@ -83,9 +84,13 @@ def deploy(project, settings, *, update_schedule=False):
     if update_schedule:
         compose('stop','n8n')
         try:
-            for filename, workflow_id in (('step.json', 'cadenceLiveStep'), ('main.json', 'cadenceLiveMain')):
-                cli('import:workflow', f'--input=/tmp/{filename}',
-                    mounts=('-v', f'{HOME}/scheduled/{filename}:/tmp/{filename}:ro'))
+            workflows = [('scheduled/step.json', 'cadenceLiveStep'),
+                         ('scheduled/main.json', 'cadenceLiveMain')]
+            if include_weekly:
+                workflows.append(('weekly/main.json', 'cadenceWeeklyMain'))
+            for filename, workflow_id in workflows:
+                cli('import:workflow', '--input=/tmp/workflow.json',
+                    mounts=('-v', f'{HOME}/{filename}:/tmp/workflow.json:ro'))
                 cli('publish:workflow', f'--id={workflow_id}')
         finally:
             compose('up','-d','--wait')
@@ -175,12 +180,21 @@ def main(admin, worker, key, publisher, *, resume_id=None, scheduled=None, catch
     os.umask(0o077)
     HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.environ.setdefault('CADENCE_CODEX_HOME', str(Path.home()/'.codex'))
-    if not shutil.which('codex') or not (Path(os.environ['CADENCE_CODEX_HOME'])/'auth.json').is_file():
-        raise SystemExit("Codex CLI login required.")
+    # The worker checks the selected provider for each scheduled run.
+    if not scheduled:
+        if not shutil.which('codex') or not (Path(os.environ['CADENCE_CODEX_HOME'])/'auth.json').is_file():
+            raise SystemExit("Codex CLI login required.")
     params = json.loads((HOME / 'connection.json').read_text())
     project = params['project']
     settings = _database_settings(params)
-    config = ROOT / '.cadence/autonomous-trial/feeds.json'
+    edition = edition_for(scheduled.workflow) if scheduled else DAILY
+    if edition == WEEKLY:
+        config = HOME / 'weekly-feeds.json'
+        if not config.exists():
+            config = ROOT / 'examples/weekly-feeds.json'
+    else:
+        config = ROOT / '.cadence/autonomous-trial/feeds.json'
+    parent_id = 'cadenceWeeklyMain' if edition == WEEKLY else 'cadenceLiveMain'
     if not config.is_file() or not Path(settings['sslrootcert']).is_file():
         raise SystemExit("Missing feed configuration or Supabase CA.")
     try:
@@ -205,7 +219,7 @@ def main(admin, worker, key, publisher, *, resume_id=None, scheduled=None, catch
             with editor_db() as editor:
                 return editor.execute(
                     'SELECT id, status FROM n8n.execution_entity WHERE "workflowId" = %s '
-                    'ORDER BY id DESC LIMIT 1', ('cadenceLiveMain',)
+                    'ORDER BY id DESC LIMIT 1', (parent_id,)
                 ).fetchone()
 
         def child_terminated(execution_id):

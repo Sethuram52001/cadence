@@ -14,6 +14,8 @@ from pathlib import Path
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
+from cadence import cli
+from cadence.editions import WEEKLY, edition_for, story_target
 from cadence.execution import ExecutionEngine, Occurrence, RetryablePublication, Run
 from cadence.guardrails import decode_document
 from cadence.ingest import TransientFeedError, collect
@@ -32,21 +34,25 @@ WORKFLOW_WAIT = timedelta(seconds=600)
 GENERATION_WAIT = timedelta(seconds=1800)
 PRIMARY_GENERATION_BUDGET = 240
 STANDARD_GENERATION_BUDGET = 480
-LOCAL_FALLBACK_GENERATION_BUDGET = 1500
+EXTENDED_GENERATION_BUDGET = 1500
 # Must match the attempt count in n8n/workflows.ts.
 MAX_ACTION_ATTEMPTS = 3
 
 
-def _trigger(run_id):
+def _post_trigger(run_id, webhook):
     client = http.client.HTTPConnection("127.0.0.1", PORT, timeout=15)
     try:
-        client.request("POST", "/webhook/cadence-live", json.dumps({"run_id": run_id}),
+        client.request("POST", f"/webhook/{webhook}", json.dumps({"run_id": run_id}),
                        {"Content-Type": "application/json"})
         response = client.getresponse()
         if not 200 <= response.status < 300:
             raise RuntimeError(f"Local n8n webhook returned HTTP {response.status}")
     finally:
         client.close()
+
+
+def _trigger(run_id):
+    _post_trigger(run_id, "cadence-live")
 
 
 def _claim(queue, run_id):
@@ -110,15 +116,14 @@ def previous_stories(storage, day):
 def _snapshot(config, cutoff, target):
     export = collect(config, cutoff)
     articles, coverage = freeze(export)
-    print("48-hour coverage", coverage, flush=True)
-    if not articles:
+    edition = edition_for(export["workflow"]["id"])
+    print(f"{edition.lookback.days * 24}-hour coverage", coverage, flush=True)
+    if not articles and edition != WEEKLY:
         raise ValueError("No eligible articles")
-    requested = export["workflow"].get("count", export.get("shared", {}).get("count", 5))
-    if type(requested) is not int or requested < 1:
-        raise ValueError("Invalid story count")
-    count = min(requested, 5, len(articles))
-    print(f"Using {count} eligible stories for this run (requested {requested})", flush=True)
-    export["workflow"]["count"] = count
+    count = story_target(export, len(articles))
+    print(f"Targeting up to {count} stories for this run", flush=True)
+    if count:
+        export["workflow"]["count"] = count
     with target.open("x", encoding="utf-8") as output:
         json.dump(export, output)
 
@@ -138,7 +143,7 @@ def run(config_path: Path, work: Path, dsn: str, storage: SupabaseStorage, *,
         resume_id: str | None = None, scheduled: Occurrence | None = None,
         catch_up=False, child_terminated=None, report_alert=None, extended_generation=False,
         publication_history_enabled=True) -> Path:
-    """Run a single live daily brief. Return the local draft after verified delivery."""
+    """Run a single live brief. Return the local draft after verified delivery."""
     with worker_lock(work):
         return _run(config_path, work, dsn, storage, resume_id=resume_id, scheduled=scheduled,
                     catch_up=catch_up, child_terminated=child_terminated, report_alert=report_alert,
@@ -149,19 +154,26 @@ def run(config_path: Path, work: Path, dsn: str, storage: SupabaseStorage, *,
 def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, child_terminated,
          report_alert, extended_generation, publication_history_enabled):
     os.environ.setdefault("CADENCE_CODEX_HOME", str(Path.home() / ".codex"))
-    if not shutil.which("codex") or not (Path(os.environ["CADENCE_CODEX_HOME"]) / "auth.json").is_file():
-        raise RuntimeError("Check the local Codex login")
     config = decode_document(config_path.read_text(encoding="utf-8"))
-    config["providers"] = [{"kind": "codex", "model": "gpt-6-luna", "authorized": True}]
+    providers = config.get("providers")
+    if not isinstance(providers, list) or len(providers) != 1:
+        raise ValueError("Configure one authorized provider for the scheduled brief")
+    primary = cli.provider_settings(providers[0], cli.PROVIDERS)
+    if primary["kind"] == "codex":
+        if not shutil.which("codex") or not (Path(os.environ["CADENCE_CODEX_HOME"]) / "auth.json").is_file():
+            raise RuntimeError("Check the local Codex login")
     config["workflow"].setdefault("corrective_retries", 0)
+    workflow = config["workflow"]["id"]
+    edition = edition_for(workflow)
     reserve = config.get("fallback_provider")
     long_local_fallback = extended_generation and isinstance(reserve, dict) and reserve.get("kind") == "ollama"
     generation_budget = None
     if long_local_fallback:
-        generation_budget = LOCAL_FALLBACK_GENERATION_BUDGET
+        generation_budget = EXTENDED_GENERATION_BUDGET
     elif reserve is not None:
         generation_budget = STANDARD_GENERATION_BUDGET
-    workflow = config["workflow"]["id"]
+    elif extended_generation and edition == WEEKLY:
+        generation_budget = EXTENDED_GENERATION_BUDGET
     day = datetime.now(ZONE).date()
     occurrence = scheduled or Occurrence(workflow, datetime.combine(day, midnight.min, ZONE))
     if scheduled and (resume_id or scheduled.workflow != workflow
@@ -170,7 +182,8 @@ def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, chi
         raise ValueError("Invalid scheduled occurrence")
     if child_terminated is not None and (not scheduled or catch_up):
         raise ValueError("Recovery requires an explicit scheduled occurrence")
-    recovery_request = work / f".retry-{day}"
+    recovery_name = f".retry-weekly-{day}" if edition == WEEKLY else f".retry-{day}"
+    recovery_request = work / recovery_name
     if scheduled and child_terminated is None and recovery_request.exists():
         raise RuntimeError("An explicit recovery request exists. Inspect n8n before resuming.")
     import psycopg
@@ -181,17 +194,17 @@ def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, chi
         existing = history.read(occurrence.id)
     except KeyError:
         if resume_id:
-            raise RuntimeError("No matching daily history to resume") from None
+            raise RuntimeError("No matching brief history to resume") from None
     else:
         if not resume_id or existing.status != "generating" or existing.artifact:
-            raise RuntimeError(f"Existing daily run is {existing.status}. Review its history.")
-    status, body = storage.request("GET", f"/storage/v1/object/authenticated/cadence-briefs/daily/{day}.md")
+            raise RuntimeError(f"Existing brief run is {existing.status}. Review its history.")
+    status, body = storage.request("GET", "/storage/v1/object/authenticated/" + edition.storage_path(day))
     if status == 200:
         raise RuntimeError(f"Brief already exists for {day}")
     if status not in (400, 404) or json.loads(body).get("code") != "NoSuchKey":
         raise RuntimeError(f"Storage preflight failed (HTTP {status})")
 
-    run_id = f"daily-{day}" if scheduled else resume_id or str(uuid4())
+    run_id = edition.request_id(day) if scheduled else resume_id or str(uuid4())
     if child_terminated is not None:
         from .retry_unclaimed import verify_expired_ingest
 
@@ -211,7 +224,7 @@ def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, chi
             verify_expired_ingest(queue, previous_id, child_terminated, now=datetime.now(UTC))
         run_id = str(uuid4())
     folder = work.resolve() / run_id
-    supervised = (scheduled and child_terminated is None and publication_history_enabled
+    supervised = (scheduled and edition != WEEKLY and child_terminated is None and publication_history_enabled
                   and os.environ.get("CADENCE_RESUME_SLOT") == occurrence.id)
     handoff = folder / ".publish-pending"
     source = folder / "articles.json"
@@ -244,7 +257,7 @@ def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, chi
                 print("Failure alert delivery unconfirmed. Inspect Notification Center.", flush=True)
 
     with psycopg.connect(dsn, autocommit=True, prepare_threshold=None) as queue:
-        print(f"Starting {occurrence.id} | n8n request {run_id} | gpt-6-luna", flush=True)
+        print(f"Starting {occurrence.id} | n8n request {run_id} | {primary['model']}", flush=True)
         actions = ("ingest", "generate", "publish")
         trigger = not scheduled or child_terminated is not None
         if resume_id:
@@ -274,8 +287,8 @@ def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, chi
             if ingest and ingest[0] == "queued" and datetime.now(UTC) - ingest[1] >= WORKFLOW_WAIT:
                 raise RuntimeError("The queued ingest is past the n8n wait window. "
                                    "Inspect n8n and use retry_unclaimed if eligible.")
-            # Startup/wake can supply a missed trigger only if n8n has not queued ingest.
-            trigger = catch_up and not ingest
+            # The daemon triggers weekly runs and fills missed native daily triggers.
+            trigger = (catch_up or edition == WEEKLY) and not ingest
         if not resume_id:
             folder.mkdir(mode=0o700, parents=True)
         if child_terminated is not None:
@@ -285,7 +298,10 @@ def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, chi
             pending_request.replace(recovery_request)
         if trigger:
             try:
-                _trigger(run_id)
+                if edition == WEEKLY:
+                    _post_trigger(run_id, "cadence-weekly")
+                else:
+                    _trigger(run_id)
             except Exception:
                 alert("trigger", Outcome.INTERVENTION_REQUIRED)
                 raise
@@ -318,12 +334,12 @@ def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, chi
                         started = datetime.now(UTC)
                         candidate = Run(occurrence.id, occurrence.scheduled_at, started)
                         if not history.claim(candidate):
-                            raise RuntimeError("Daily run already claimed")
+                            raise RuntimeError("Brief run already claimed")
                         claimed = candidate
                     elif history.read(occurrence.id) != claimed:
                         raise RuntimeError("History changed before ingest retry")
                     cutoff = occurrence.scheduled_at if scheduled else claimed.started_at
-                    if scheduled:
+                    if scheduled and edition != WEEKLY:
                         seen = previous_stories(storage, day)
                         previous = config.get("previous", {})
                         if previous.get("workflow_id") == workflow:
@@ -341,15 +357,15 @@ def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, chi
                         primary_time_limit=PRIMARY_GENERATION_BUDGET if long_local_fallback else None,
                     )
                     draft = Path(reference)
-                    save_receipt(draft)
+                    save_receipt(draft, edition=edition)
                     history.update(claimed, replace(claimed, status="ready", artifact=reference))
                 else:
                     with history.publication_lock(occurrence.id, wait=True):
-                        content, verified = read_draft(draft)
+                        content, verified = read_draft(draft, edition=edition)
                         if not verified:
                             raise ValueError("Saved brief has no integrity receipt")
                         destination = BriefDestination(storage, day, content, confirmed_absent=False,
-                                                      allow_retry=publication_history_enabled)
+                                                      allow_retry=publication_history_enabled, edition=edition)
                         delivery_started = True
                         origin = None
                         if publication_history_enabled:

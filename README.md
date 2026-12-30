@@ -34,6 +34,12 @@ The [Temporal experiment](docs/temporal-integration.md) and
 must be awake and logged in for on-time generation. The iPhone can pick
 up previously published briefs independently.
 
+## Weekly Engineering Reads
+
+[Weekly Engineering Reads](docs/weekly-engineering-reads.md) selects up to
+five engineering articles from curated feeds each Saturday at 08:00 IST.
+It uses the same n8n action workflow and Apple Notes pickup as the daily brief.
+
 ## Product and architecture
 
 - [Product vision](docs/product/vision.md)

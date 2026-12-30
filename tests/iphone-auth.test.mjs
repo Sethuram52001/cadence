@@ -32,7 +32,9 @@ function phone() {
         assert.equal(this.headers.Authorization, 'Bearer access-' + next)
         assert.match([...store.values()].join(), new RegExp('refresh-' + next))
         if (this.url.endsWith('/list/cadence-briefs')) {
-          return JSON.stringify([{id:'fixture', name:'2026-12-20.md'}])
+          const rows = JSON.parse(this.body).prefix === 'daily'
+            ? [{id:'fixture', name:'2026-12-20.md'}] : []
+          return JSON.stringify(rows)
         }
         assert.ok(this.url.endsWith('/authenticated/cadence-briefs/daily/2026-12-20.md'))
         return '# Technology Brief\n\nPrivate content'
@@ -144,7 +146,8 @@ test('catch-up reads later pages and keeps three missing briefs with their links
     if (this.url.includes('/auth/')) return original.call(this)
     this.response = {statusCode:200}
     if (this.url.endsWith('/list/cadence-briefs')) {
-      const {offset,sortBy} = JSON.parse(this.body)
+      const {prefix,offset,sortBy} = JSON.parse(this.body)
+      if (prefix === 'weekly') return '[]'
       assert.equal(sortBy.order, 'asc')
       const row = day => ({id:day, name:'2026-12-'+day+'.md'})
       if (!offset) return JSON.stringify([...Array(49).fill({id:null,name:'folder'}),row(20)])
@@ -173,4 +176,77 @@ test('expired login returns no note or server details', async () => {
   }
   await assert.rejects(p.pickup('Cadence'), /^Error: Cadence stopped during renewal HTTP 400$/)
   assert.equal(p.device.output, undefined)
+})
+
+test('Saturday daily and weekly titles are independent and share one Notes pickup', async () => {
+  const p = phone()
+  await p.run(true)
+  const original = p.device.Request.prototype.loadString
+  const downloaded = []
+  p.device.Request.prototype.loadString = async function () {
+    if (this.url.includes('/auth/')) return original.call(this)
+    this.response = {statusCode:200}
+    if (this.url.endsWith('/list/cadence-briefs')) {
+      return JSON.stringify([{id:'fixture', name:'2027-01-02.md'}])
+    }
+    downloaded.push(this.url.split('/').slice(-2).join('/'))
+    return this.url.includes('/weekly/')
+      ? '# Weekly Engineering Reads\n\n[Engineering article](https://example.org/article)'
+      : '# Technology Brief\n\nA daily story'
+  }
+  assert.deepEqual(await p.pickup('Cadence\nTechnology Brief 2027-01-02'), {
+    briefs: ['Weekly Engineering Reads 2027-01-02\n\n[Engineering article](https://example.org/article)']
+  })
+  assert.deepEqual(await p.pickup('Cadence\nWeekly Engineering Reads 2027-01-02'), {
+    briefs: ['Technology Brief 2027-01-02\n\nA daily story']
+  })
+  assert.deepEqual(downloaded, ['weekly/2027-01-02.md', 'daily/2027-01-02.md'])
+})
+
+test('a broken weekly file preserves daily pickup and reports only the failed stage', async () => {
+  const p = phone()
+  await p.run(true)
+  const original = p.device.Request.prototype.loadString
+  p.device.Request.prototype.loadString = async function () {
+    if (this.url.includes('/auth/')) return original.call(this)
+    this.response = {statusCode:200}
+    if (this.url.endsWith('/list/cadence-briefs')) {
+      return JSON.stringify([{id:'fixture', name:'2027-01-02.md'}])
+    }
+    return this.url.includes('/weekly/') ? 'private response' : '# Technology Brief\n\nDaily story'
+  }
+  assert.deepEqual(await p.pickup('Cadence'), {
+    briefs: ['Technology Brief 2027-01-02\n\nDaily story'],
+    warnings: ['download weekly']
+  })
+  await assert.rejects(p.pickup('Cadence\nTechnology Brief 2027-01-02'),
+    /^Error: Cadence stopped during download weekly$/)
+})
+
+test('a failed daily listing still returns weekly reads and retries the daily edition on replay', async () => {
+  const p = phone()
+  await p.run(true)
+  const original = p.device.Request.prototype.loadString
+  let unavailable = true
+  p.device.Request.prototype.loadString = async function () {
+    if (this.url.includes('/auth/')) return original.call(this)
+    this.response = {statusCode:200}
+    if (this.url.endsWith('/list/cadence-briefs')) {
+      if (JSON.parse(this.body).prefix === 'daily' && unavailable) {
+        this.response.statusCode = 503
+        return 'private server details'
+      }
+      return JSON.stringify([{id:'fixture', name:'2027-01-02.md'}])
+    }
+    return this.url.includes('/weekly/') ? '# Weekly Engineering Reads\n\nWeekly story'
+      : '# Technology Brief\n\nDaily story'
+  }
+  assert.deepEqual(await p.pickup('Cadence'), {
+    briefs: ['Weekly Engineering Reads 2027-01-02\n\nWeekly story'],
+    warnings: ['list daily HTTP 503']
+  })
+  unavailable = false
+  assert.deepEqual(await p.pickup('Cadence\nWeekly Engineering Reads 2027-01-02'), {
+    briefs: ['Technology Brief 2027-01-02\n\nDaily story']
+  })
 })

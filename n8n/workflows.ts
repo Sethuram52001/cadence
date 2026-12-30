@@ -8,6 +8,15 @@ if ($execution.mode !== 'production' || typeof id !== 'string' ||
 }
 return [{ json: { run_id: id, scenario: 'live' } }];`;
 
+const weeklyInput = `
+const event = $input.first().json;
+const local = $now.setZone('Asia/Kolkata');
+if ($execution.mode === 'production' && local.weekday === 6 &&
+    event.body?.run_id === 'weekly-' + local.toISODate()) {
+  return [{ json: { run_id: event.body.run_id, scenario: 'live' } }];
+}
+` + liveInput;
+
 const scheduledInput = `
 const event = $input.first().json;
 const daily = 'daily-' + $now.setZone('Asia/Kolkata').toISODate();
@@ -27,15 +36,16 @@ function condition(name: string, status: string, position: [number, number]) {
   } });
 }
 
-export function definitions(mode: 'scheduled' | 'live' | 'sandbox', sandboxWait = 10) {
+export function definitions(mode: 'scheduled' | 'weekly' | 'live' | 'sandbox', sandboxWait = 10) {
   const scheduled = mode === 'scheduled';
-  const live = scheduled || mode === 'live';
+  const weekly = mode === 'weekly';
+  const live = scheduled || weekly || mode === 'live';
   if (!live && mode !== 'sandbox') throw new Error('Unknown workflow mode');
   const waitSeconds = live ? 600 : sandboxWait;
   if (!Number.isInteger(waitSeconds) || waitSeconds < 1 || waitSeconds > 900) {
     throw new Error('CADENCE_TRIAL_WAIT_SECONDS must be an integer between 1 and 900');
   }
-  const mainId = live ? 'cadenceLiveMain' : 'cadenceProtoMain';
+  const mainId = weekly ? 'cadenceWeeklyMain' : live ? 'cadenceLiveMain' : 'cadenceProtoMain';
   const stepId = live ? 'cadenceLiveStep' : 'cadenceProtoStep';
   const title = live ? 'Cadence Daily Technology Brief' : 'Cadence Prototype';
   const schema = live ? 'cadence.' : '';
@@ -47,15 +57,15 @@ export function definitions(mode: 'scheduled' | 'live' | 'sandbox', sandboxWait 
     node({ type: 'n8n-nodes-base.postgres', version: 2.6,
       config: { name, parameters, credentials: { postgres }, position,
         ...(alwaysOutputData ? { alwaysOutputData: true } : {}) } });
-  const main = workflow(mainId, title);
+  const main = workflow(mainId, weekly ? 'Cadence Weekly Engineering Reads' : title);
   const webhook = trigger({ type: 'n8n-nodes-base.webhook', version: 2,
     config: { name: live ? 'Run from CLI' : 'Trigger smoke case', position: [0, live ? 100 : 220],
-      webhookId: live ? 'cadenceLiveHook' : 'cadenceProtoHook',
-      parameters: { httpMethod: 'POST', path: live ? 'cadence-live' : 'cadence-prototype',
+      webhookId: weekly ? 'cadenceWeeklyHook' : live ? 'cadenceLiveHook' : 'cadenceProtoHook',
+      parameters: { httpMethod: 'POST', path: weekly ? 'cadence-weekly' : live ? 'cadence-live' : 'cadence-prototype',
         responseMode: 'onReceived' } } });
   const input = node({ type: 'n8n-nodes-base.code', version: 2, config: {
     name: 'Run identity', position: [240, 100],
-    parameters: { jsCode: scheduled ? scheduledInput : live ? liveInput :
+    parameters: { jsCode: scheduled ? scheduledInput : weekly ? weeklyInput : live ? liveInput :
       'return [{json:{run_id:String($execution.id),scenario:$input.first().json.body?.scenario ?? "normal"}}];' },
   } });
   if (scheduled) {
@@ -88,7 +98,7 @@ export function definitions(mode: 'scheduled' | 'live' | 'sandbox', sandboxWait 
     previous = call;
   }
 
-  const child = workflow(stepId, title + ' Action');
+  const child = workflow(stepId, live ? 'Cadence Brief Action' : title + ' Action');
   const start = trigger({ type: 'n8n-nodes-base.executeWorkflowTrigger', version: 1.1,
     config: { name: 'Action input', position: [0, 100], parameters: {
       inputSource: 'workflowInputs', workflowInputs: {

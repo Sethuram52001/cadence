@@ -149,3 +149,90 @@ class UnattendedTests(unittest.TestCase):
         storage.request.side_effect = [(403, b"")]
         with self.assertRaises(RuntimeError):
             previous_stories(storage, today)
+
+    def test_saturday_dispatches_both_editions_once_and_sunday_dispatches_daily(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from cadence.editions import WEEKLY
+        from cadence.n8n.daemon import dispatch
+
+        saturday = datetime(2027, 1, 2, 8, tzinfo=ZoneInfo("Asia/Kolkata"))
+        calls = []
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            def execute(slot, catch_up):
+                calls.append(slot.id)
+            for now in (saturday.replace(hour=7), saturday, saturday, saturday.replace(day=3)):
+                dispatch(home, now, saturday.date(), False, execute)
+                dispatch(home, now, saturday.date(), False, execute, edition=WEEKLY)
+        self.assertEqual(calls, [
+            "daily-tech-brief:2027-01-02T02:30:00+00:00",
+            "weekly-engineering-reads:2027-01-02T02:30:00+00:00",
+            "daily-tech-brief:2027-01-03T02:30:00+00:00",
+        ])
+
+    def test_late_saturday_wake_launches_weekly_before_the_next_tick(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from cadence.n8n.daemon import serve
+
+        late = datetime(2027, 1, 2, 23, 59, 55, tzinfo=ZoneInfo("Asia/Kolkata"))
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            (home / "first-day").write_text("2027-01-02")
+            (home / "weekly-first-day").write_text("2027-01-02")
+            (home / "2027-01-02.started").write_text("daily-tech-brief:2027-01-02T02:30:00+00:00")
+            with (
+                patch("cadence.n8n.daemon.ensure_editor"),
+                patch("cadence.n8n.daemon.datetime") as clock,
+                patch("cadence.n8n.daemon.sleep", side_effect=EOFError),
+                patch("cadence.n8n.daemon.subprocess.run") as child,
+                self.assertRaises(EOFError),
+            ):
+                clock.now.return_value = late
+                serve(home, {"project": "example"})
+            child.assert_called_once()
+            self.assertEqual(child.call_args.args[0][-4:],
+                             ["2027-01-02T02:30:00+00:00", "--edition", "weekly", "--catch-up"])
+
+    def test_saturday_service_runs_weekly_once_after_pending_daily_recovery_clears(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from cadence.n8n.daemon import serve
+
+        saturday = datetime(2027, 1, 2, 8, tzinfo=ZoneInfo("Asia/Kolkata"))
+        events = []
+
+        def run(command, **options):
+            events.append("weekly" if "--edition" in command else "daily")
+
+        def check(home, params, slot, *, final):
+            events.append("check " + slot.workflow)
+            return events.count("check daily-tech-brief") == 1
+
+        def tick(seconds):
+            events.append("sleep")
+            if events.count("sleep") == 3:
+                raise EOFError
+            clock.now.return_value = saturday.replace(minute=events.count("sleep"))
+
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            (home / "first-day").write_text("2027-01-02")
+            (home / "weekly-first-day").write_text("2027-01-02")
+            with (
+                patch("cadence.n8n.daemon.ensure_editor"),
+                patch("cadence.n8n.daemon.datetime") as clock,
+                patch("cadence.n8n.daemon.sleep", side_effect=tick),
+                patch("cadence.n8n.daemon.subprocess.run", side_effect=run),
+                patch("cadence.n8n.wake.check_pending", side_effect=check),
+                self.assertRaises(EOFError),
+            ):
+                clock.now.return_value = saturday
+                serve(home, {"project": "example"})
+        self.assertEqual(events, [
+            "daily", "check daily-tech-brief", "sleep",
+            "check daily-tech-brief", "weekly", "sleep", "sleep",
+        ])

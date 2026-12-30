@@ -1,4 +1,4 @@
-"""Local Cadence worker for the scheduled n8n Technology Brief."""
+"""Local Cadence worker for scheduled n8n briefs."""
 import argparse
 from datetime import date, datetime, time, timedelta
 from getpass import getpass
@@ -11,6 +11,7 @@ import sys
 from time import sleep
 from zoneinfo import ZoneInfo
 
+from cadence.editions import DAILY, WEEKLY
 from cadence.schedule import DailySchedule
 from .power import keep_awake
 
@@ -19,20 +20,31 @@ AT = time(8)
 LABEL = "local.cadence.daily-brief"
 
 
-def due_slot(now, at, first_day):
-    schedule = DailySchedule("daily-tech-brief", at, ZONE.key, "local")
+def due_slot(now, at, first_day, *, edition=DAILY):
+    if edition == WEEKLY and now.astimezone(ZONE).weekday() != 5:
+        return None
+    schedule = DailySchedule(edition.workflow, at, ZONE.key, "local")
     slot = schedule.due(now, "local")
     if slot and slot.scheduled_at.astimezone(ZONE).date() >= first_day:
         return slot
     return None
 
 
-def dispatch(home, now, first_day, catch_up, execute):
+def first_day_path(home, edition):
+    return home / ("weekly-first-day" if edition == WEEKLY else "first-day")
+
+
+def start_marker(home, day, edition):
+    name = edition.request_id(day) if edition == WEEKLY else day.isoformat()
+    return home / f"{name}.started"
+
+
+def dispatch(home, now, first_day, catch_up, execute, *, edition=DAILY):
     """Consume a local wake signal once, even when Supabase is unreachable."""
-    slot = due_slot(now, AT, first_day)
+    slot = due_slot(now, AT, first_day, edition=edition)
     if slot is None:
         return
-    marker = home / f"{now.astimezone(ZONE).date()}.started"
+    marker = start_marker(home, now.astimezone(ZONE).date(), edition)
     try:
         with marker.open("x") as stream:
             stream.write(slot.id)
@@ -81,12 +93,26 @@ def serve(home, params):
         # LaunchAgent can outlive changes to the Python files in this checkout.
         command = [sys.executable, "-u", "-m", "cadence.n8n.daemon",
                    "run-scheduled", slot.scheduled_at.isoformat()]
+        if slot.workflow == WEEKLY.workflow:
+            command.extend(("--edition", WEEKLY.prefix))
         if catch_up:
             command.append("--catch-up")
             if previous is not None:
                 command.append("--ensure-editor")
         subprocess.run(command, check=True, env={**os.environ, "CADENCE_RESUME_SLOT": slot.id})
 
+    def dispatch_edition(edition, now, waking):
+        try:
+            eligible = first if edition == DAILY else date.fromisoformat(weekly_start.read_text())
+            dispatch(home, now, eligible, waking, execute, edition=edition)
+        except subprocess.CalledProcessError as error:
+            print(now.isoformat(), edition.title, "exited", error.returncode,
+                  "Review the earlier worker log and n8n Executions.")
+        except (Exception, SystemExit) as error:
+            print(now.isoformat(), edition.title, "dispatch stopped", type(error).__name__,
+                  "Check the checkout and launch marker.")
+
+    weekly_start = first_day_path(home, WEEKLY)
     previous = None
     last_day = None
     next_check = None
@@ -100,14 +126,7 @@ def serve(home, params):
             last_day = now.date()
             next_check = now
             checks_left = 40  # Cover the 30-minute n8n generation wait plus startup time.
-            try:
-                dispatch(home, now, first, waking, execute)
-            except subprocess.CalledProcessError as error:
-                print(now.isoformat(), "Daily run exited", error.returncode,
-                      "Review the earlier worker log and n8n Executions.")
-            except (Exception, SystemExit) as error:
-                print(now.isoformat(), "Daily dispatch stopped", type(error).__name__,
-                      "Check the checkout and daily launch marker.")
+            dispatch_edition(DAILY, now, waking)
         if next_check is not None and (now >= next_check or waking):
             from .wake import check_pending
 
@@ -122,12 +141,17 @@ def serve(home, params):
                         next_check = datetime.now(ZONE) + timedelta(minutes=1)
                 except (OSError, subprocess.SubprocessError) as error:
                     print("Check the local handoff marker and alerts", slot.id, type(error).__name__)
+            # A pending daily handoff takes priority. Recheck the date after recovery.
+            if next_check is None and weekly_start.is_file():
+                current = datetime.now(ZONE)
+                if current.date() == last_day:
+                    dispatch_edition(WEEKLY, current, waking)
         previous = now
         sleep(10)
 
 
 @keep_awake()
-def run_scheduled(scheduled_at, catch_up, start_editor):
+def run_scheduled(scheduled_at, catch_up, start_editor, *, edition=DAILY):
     from .keychain import credentials
     from .supabase import HOME, main
 
@@ -135,23 +159,23 @@ def run_scheduled(scheduled_at, catch_up, start_editor):
         params = json.loads((HOME / "connection.json").read_text())
         if (HOME / "installed").read_text() != params["project"] or not (HOME / "deployed").exists():
             raise ValueError("Deployment incomplete")
-        first = date.fromisoformat((HOME / "first-day").read_text())
+        first = date.fromisoformat(first_day_path(HOME, edition).read_text())
     except (OSError, ValueError, TypeError, KeyError) as error:
         raise SystemExit(f"Scheduled worker setup unavailable ({type(error).__name__}). "
                          "Check the local Supabase deployment and first-day file.") from None
-    slot = due_slot(datetime.now(ZONE), AT, first)
+    slot = due_slot(datetime.now(ZONE), AT, first, edition=edition)
     if slot is None or slot.scheduled_at != scheduled_at:
         raise SystemExit("Scheduled request is outside the eligible occurrence.")
-    marker = HOME / f"{scheduled_at.astimezone(ZONE).date()}.started"
+    marker = start_marker(HOME, scheduled_at.astimezone(ZONE).date(), edition)
     if not marker.is_file() or marker.read_text() != slot.id:
-        raise SystemExit("Scheduled request does not match its daily launch marker.")
+        raise SystemExit(f"Scheduled request does not match its {edition.prefix} launch marker.")
     if start_editor:
         try:
             ensure_editor(params)
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             raise SystemExit(f"Could not ready local n8n ({type(error).__name__}). "
                              "Check Docker Desktop and run daemon health.") from None
-    if catch_up:
+    if catch_up and edition == DAILY:
         # Allow an on-time native trigger to finish enqueuing after wake.
         delay = (slot.scheduled_at - datetime.now(ZONE)).total_seconds() + 25
         if delay > 0:
@@ -172,7 +196,7 @@ def configure(project, values, verify, credentials):
     print("Keychain readback PASS")
 
 
-def control(action):
+def control(action, *, include_weekly=False):
     import plistlib
     from .supabase import ROOT, HOME, STACK, deploy, main
     from .keychain import credentials
@@ -195,8 +219,16 @@ def control(action):
         with worker_lock(HOME / "results"):
             subprocess.run(["npm", "--prefix", str(STACK), "run", "build", "--",
                             str(HOME / "scheduled"), "--scheduled"], check=True)
+            if include_weekly:
+                subprocess.run(["npm", "--prefix", str(STACK), "run", "build", "--",
+                                str(HOME / "weekly"), "--weekly"], check=True)
             deploy(params["project"], {"host": params["host"], "sslrootcert": params["ca"]},
-                   update_schedule=True)
+                   update_schedule=True, include_weekly=include_weekly)
+            weekly_start = first_day_path(HOME, WEEKLY)
+            if include_weekly and not weekly_start.exists():
+                now = datetime.now(ZONE)
+                first = now.date() + timedelta(days=int(now.time() >= AT))
+                weekly_start.write_text(first.isoformat())
         return
     if action in ("stop", "disable"):
         if running:
@@ -249,20 +281,25 @@ def cli():
     parser.add_argument("scheduled_at", nargs="?", type=datetime.fromisoformat)
     parser.add_argument("--catch-up", action="store_true")
     parser.add_argument("--ensure-editor", action="store_true")
+    parser.add_argument("--edition", choices=(DAILY.prefix, WEEKLY.prefix), default=DAILY.prefix)
+    parser.add_argument("--include-weekly", action="store_true")
     args = parser.parse_args()
     action = args.action
+    if args.include_weekly and action != "refresh-workflows":
+        parser.error("--include-weekly requires refresh-workflows")
     if action == "run-scheduled":
         if args.scheduled_at is None or args.scheduled_at.utcoffset() is None:
             parser.error("run-scheduled requires a scheduled instant with its time zone")
-    elif args.scheduled_at is not None or args.catch_up or args.ensure_editor:
+    elif args.scheduled_at is not None or args.catch_up or args.ensure_editor or args.edition != DAILY.prefix:
         parser.error("scheduled arguments require run-scheduled")
     if action == "health":
         from .health import report_health
         raise SystemExit(report_health())
     try:
         if action == "run-scheduled":
-            return run_scheduled(args.scheduled_at, args.catch_up, args.ensure_editor)
-        control(action)
+            edition = WEEKLY if args.edition == WEEKLY.prefix else DAILY
+            return run_scheduled(args.scheduled_at, args.catch_up, args.ensure_editor, edition=edition)
+        control(action, include_weekly=args.include_weekly)
     except ImportError as error:
         name = error.name or ""
         module = f" ({name})" if name.startswith("cadence.") and all(

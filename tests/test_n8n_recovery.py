@@ -355,3 +355,29 @@ class PublicationRetryClassificationTests(unittest.TestCase):
                 with self.assertRaises(UncertainDelivery):
                     destination.publish(OCCURRENCE.id, "saved draft")
                 self.assertEqual(storage.request.call_count, 2)
+
+
+class WeeklyRecoveryTests(unittest.TestCase):
+    def test_weekly_readback_reconciles_the_weekly_object_on_the_original_run(self):
+        from cadence.artifacts import brief_artifact_path
+        from cadence.editions import WEEKLY
+        from cadence.n8n.recovery import recover_publication
+
+        when = datetime(2027, 1, 2, 2, 30, tzinfo=timezone.utc)
+        occurrence = Occurrence(WEEKLY.workflow, when)
+        request = "weekly-2027-01-02"
+        content = b"# Weekly Engineering Reads\n\nAn engineering article\n"
+        with TemporaryDirectory() as folder:
+            work = Path(folder).resolve()
+            draft = brief_artifact_path(work / request, occurrence.id)
+            draft.parent.mkdir(parents=True)
+            draft.write_bytes(content)
+            save_receipt(draft, edition=WEEKLY)
+            history = History(Run(occurrence.id, when, when, str(draft), "publishing", 1))
+            storage = Mock()
+            storage.request.return_value = (200, content)
+            run = recover_publication(history, lambda _: [request], storage, work, occurrence.id)
+        storage.request.assert_called_once_with(
+            "GET", "/storage/v1/object/authenticated/cadence-briefs/weekly/2027-01-02.md"
+        )
+        self.assertEqual((run.id, run.status, run.delivery_attempts), (occurrence.id, "published", 1))

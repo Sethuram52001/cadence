@@ -5,6 +5,8 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from urllib.parse import unquote, urlsplit
 
+from .editions import DAILY, WEEKLY, edition_for
+
 
 TRACKING = {"utm_source", "utm_medium", "utm_campaign", "utm_id",
             "utm_term", "utm_content", "gclid", "fbclid"}
@@ -77,14 +79,16 @@ def _items(listing):
         raise ValueError(f"{publisher}: missing listing page {len(seen) + 1}")
 
 
-def eligible(published, cutoff):
+def eligible(published, cutoff, edition=DAILY):
     age = cutoff.astimezone(UTC) - published.astimezone(UTC)
-    return timedelta(0) <= age < timedelta(hours=48)
+    if edition == WEEKLY:
+        return timedelta(0) < age <= edition.lookback
+    return timedelta(0) <= age < edition.lookback
 
 
-def _candidates(listing, cutoff):
+def _candidates(listing, cutoff, edition):
     for item, location in _items(listing):
-        if not eligible(_instant(item, "published", location), cutoff):
+        if not eligible(_instant(item, "published", location), cutoff, edition):
             continue
         url = _url(item, "url", location)
         canonical = _url(item, "canonical_url", location) if "canonical_url" in item else url
@@ -103,6 +107,7 @@ def freeze(data):
     cutoff = _instant(data, "cutoff", "export")
     workflow = data.get("workflow")
     workflow_id = _text(workflow, "id", "workflow")
+    edition = edition_for(workflow_id)
     publishers = _collection(workflow, "publishers", "workflow", str)
     if not publishers or any(not p.strip() or not p.isprintable() for p in publishers):
         raise ValueError("workflow: invalid publishers")
@@ -114,7 +119,7 @@ def freeze(data):
         matches = [entry for entry in listings if entry.get("publisher") == publisher]
         if len(matches) != 1:
             raise ValueError(f"{publisher}: expected exactly one listing")
-        for location, article in _candidates(matches[0], cutoff):
+        for location, article in _candidates(matches[0], cutoff, edition):
             identity = article["id"]
             for key in (identity, _article_id(article["url"])):
                 if aliases.setdefault(key, identity) != identity:

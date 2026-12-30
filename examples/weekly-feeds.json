@@ -1,0 +1,26 @@
+{
+  "workflow": {
+    "id": "weekly-engineering-reads",
+    "count": 5,
+    "corrective_retries": 1,
+    "publishers": [
+      "Cloudflare Engineering",
+      "The GitHub Blog",
+      "Kubernetes",
+      "The Go Blog",
+      "Charity Majors",
+      "Simon Willison"
+    ],
+    "primary": ["Systems and infrastructure", "Backend engineering", "Software design"],
+    "secondary": ["Developer tooling", "Data systems", "Applied AI engineering"]
+  },
+  "feeds": {
+    "Cloudflare Engineering": {"url": "https://blog.cloudflare.com/tag/engineering/rss"},
+    "The GitHub Blog": {"url": "https://blog.github.com/feed/"},
+    "Kubernetes": {"url": "https://kubernetes.io/feed.xml", "full_text": "description"},
+    "The Go Blog": {"url": "https://go.dev/blog/feed.atom"},
+    "Charity Majors": {"url": "https://charity.wtf/feed"},
+    "Simon Willison": {"url": "https://simonwillison.net/atom/entries/", "full_text": "summary"}
+  },
+  "providers": [{"kind": "codex", "model": "gpt-6-luna", "authorized": true}]
+}

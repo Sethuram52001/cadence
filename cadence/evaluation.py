@@ -8,6 +8,7 @@ from copy import deepcopy
 from hashlib import sha256
 
 from . import batching
+from .editions import DAILY, WEEKLY
 from .brief import BriefRequest, BriefResponse, SCHEMA, render, validate
 from .guardrails import ProviderUnavailable, check_input, decode_document, run_step, size
 
@@ -111,7 +112,7 @@ def _total_usage(calls):
     return usage or "unknown"
 
 
-def evaluate(provider, generate, frozen, attempt, prepared, retries, budget, *, deadline=None):
+def evaluate(provider, generate, frozen, attempt, prepared, retries, budget, *, deadline=None, edition=DAILY):
     limit, plan = prepared
     calls = attempt["calls"] = []
 
@@ -124,7 +125,7 @@ def evaluate(provider, generate, frozen, attempt, prepared, retries, budget, *, 
 
         def check_stories(response):
             return validate(response, payload["articles"], payload["count"],
-                            max_note_bytes=max_note_bytes)
+                            max_note_bytes=max_note_bytes, weekly_selection=edition == WEEKLY and step == "select")
 
         return run_step(_message(provider, payload), output=BriefResponse,
                         validate=check_stories, send=send, retries=retries,
@@ -142,4 +143,4 @@ def evaluate(provider, generate, frozen, attempt, prepared, retries, budget, *, 
         article["id"]: sha256(article["body"].encode()).hexdigest() for article in articles
     }
     attempt["selected_ids"] = [story["id"] for story in stories]
-    return render(articles, stories)
+    return render(articles, stories, edition=edition)

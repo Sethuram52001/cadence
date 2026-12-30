@@ -9,6 +9,7 @@ import sys
 from uuid import UUID
 
 from cadence.artifacts import brief_artifact_path
+from cadence.editions import edition_for
 from cadence.execution import ExecutionEngine, Occurrence, PublicationInProgress, Run, UncertainDelivery
 from cadence.notes import BriefDestination
 
@@ -20,8 +21,8 @@ class RecoveryRequired(ValueError):
     """Explain why recovery requires operator action."""
 
 
-def _request_matches(request: str, day) -> bool:
-    if request == f"daily-{day}":
+def _request_matches(request: str, day, edition) -> bool:
+    if request == edition.request_id(day):
         return True
     try:
         identity = UUID(request)
@@ -30,7 +31,7 @@ def _request_matches(request: str, day) -> bool:
     return identity.version == 4 and str(identity) == request
 
 
-def _saved_draft(run: Run, work: Path, generated_artifacts, *, daily_only=False) -> tuple[bytes, bool]:
+def _saved_draft(run: Run, work: Path, generated_artifacts, edition, *, scheduled_only=False) -> tuple[bytes, bool]:
     if not run.artifact or run.status not in {
         "ready", "publishing", "retryable_publication", "partial_success", "published",
     }:
@@ -41,14 +42,14 @@ def _saved_draft(run: Run, work: Path, generated_artifacts, *, daily_only=False)
     if day != run.started_at.astimezone(ZONE).date():
         raise RecoveryRequired("Run started outside its publication date")
     requests = generated_artifacts(run.artifact)
-    if (len(requests) != 1 or not _request_matches(requests[0], day)
-            or (daily_only and requests[0] != f"daily-{day}")):
+    if (len(requests) != 1 or not _request_matches(requests[0], day, edition)
+            or (scheduled_only and requests[0] != edition.request_id(day))):
         raise RecoveryRequired("No unique n8n generation record matches this brief")
     expected = brief_artifact_path(work.resolve() / requests[0], run.id)
     if Path(run.artifact) != expected or expected.resolve() != expected or not expected.is_file():
         raise RecoveryRequired("Saved brief is missing or has an unexpected path")
     try:
-        return read_draft(expected)
+        return read_draft(expected, edition=edition)
     except (OSError, ValueError):
         raise RecoveryRequired("Saved brief or integrity receipt cannot be verified") from None
 
@@ -70,14 +71,17 @@ def _recover(history, generated_artifacts, storage, work, run_id, confirmed_abse
              publication_history_enabled, *, scheduled=None):
     with history.publication_lock(run_id):
         run = history.read(run_id)
+        edition = edition_for(run.id.partition(":")[0])
         if scheduled and (run.id != scheduled.id or run.scheduled_at != scheduled.scheduled_at
                           or run.status not in {"ready", "partial_success"} or run.delivery_attempts != 0):
             raise RecoveryRequired("No unattempted publication for this scheduled run")
-        content, verified = _saved_draft(run, work, generated_artifacts, daily_only=scheduled is not None)
+        content, verified = _saved_draft(
+            run, work, generated_artifacts, edition, scheduled_only=scheduled is not None,
+        )
         if scheduled and not verified:
             raise RecoveryRequired("Resuming publication requires a verified integrity receipt")
         day = run.scheduled_at.astimezone(ZONE).date()
-        destination = BriefDestination(storage, day, content, confirmed_absent)
+        destination = BriefDestination(storage, day, content, confirmed_absent, edition=edition)
         outcome = destination.readback()
         if outcome == "published":
             if run.status == "published":
@@ -109,7 +113,7 @@ def _recover(history, generated_artifacts, storage, work, run_id, confirmed_abse
         if scheduled:
             # No delivery was started. Permit a first create after another
             # lookup if the interruption recorded partial success.
-            destination = BriefDestination(storage, day, content, confirmed_absent=True)
+            destination = BriefDestination(storage, day, content, confirmed_absent=True, edition=edition)
             origin = "initial"
         return engine.deliver(run.id, destination, on_failure=failure, delivery_origin=origin)
 
