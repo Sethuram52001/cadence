@@ -99,8 +99,9 @@ class ExecutionEngine:
             return run
         if run.artifact is None:
             raise ValueError("Run has no saved artifact")
-        if delivery_origin == "initial" and run.status != "ready":
-            raise UncertainDelivery("Initial publication requires a ready run")
+        if delivery_origin == "initial" and (run.status not in {"ready", "partial_success"}
+                                             or run.delivery_attempts != 0):
+            raise UncertainDelivery("Initial publication requires a saved draft with no prior attempts")
         if delivery_origin == "automatic" and run.status != "retryable_publication":
             raise UncertainDelivery("Automatic publication requires a confirmed rejection")
         if run.status in {"publishing", "partial_success", "retryable_publication"}:

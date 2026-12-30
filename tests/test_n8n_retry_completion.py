@@ -50,7 +50,13 @@ class RetryCompletionTests(unittest.TestCase):
     def test_saved_brief_is_partial_success_when_generation_callback_cannot_be_confirmed(self):
         self.run_replacement(lose_generation_callback=True)
 
-    def run_replacement(self, *, fail_generation=False, use_fallback=False,
+    def test_interrupted_daily_handoff_leaves_a_publication_only_marker(self):
+        self.run_replacement(lose_generation_callback=True, daily=True)
+
+    def test_older_scheduler_still_alerts_when_it_cannot_monitor_the_handoff(self):
+        self.run_replacement(lose_generation_callback=True, daily=True, supervised=False)
+
+    def run_replacement(self, *, daily=False, supervised=True, fail_generation=False, use_fallback=False,
                         local_fallback=False, fail_publication=False, ingest_failures=0,
                         publication_rejections=0, publication_history_enabled=True,
                         lose_generation_callback=False):
@@ -80,6 +86,9 @@ class RetryCompletionTests(unittest.TestCase):
         def execute(sql, params):
             nonlocal prior_artifact, previous_result
             result = Mock()
+            if "SELECT status, enqueued_at" in sql:
+                result.fetchone.return_value = ("queued", now)
+                return result
             if "SELECT step, attempt, scenario, status, callback" in sql:
                 original_reads.append(params)
                 result.fetchall.return_value = [pending_ingest]
@@ -197,7 +206,8 @@ class RetryCompletionTests(unittest.TestCase):
                 }
             config.write_text(json.dumps(settings))
             with (
-                patch.dict("os.environ", {"CADENCE_CODEX_HOME": str(home)}),
+                patch.dict("os.environ", {"CADENCE_CODEX_HOME": str(home),
+                                          "CADENCE_RESUME_SLOT": slot.id if supervised else ""}),
                 patch("cadence.n8n.worker.shutil.which", return_value="/fake/codex"),
                 patch("cadence.n8n.worker.datetime", clock),
                 patch("cadence.n8n.worker._trigger", side_effect=trigger),
@@ -212,7 +222,14 @@ class RetryCompletionTests(unittest.TestCase):
                 if lose_generation_callback:
                     with self.assertRaisesRegex(RuntimeError, "Action result saved"):
                         run(config, home / "work", "fake", storage, scheduled=slot,
-                            child_terminated=child_terminated, report_alert=alerts.append)
+                            child_terminated=None if daily else child_terminated, report_alert=alerts.append)
+                    marker = home / "work" / original_request / ".publish-pending"
+                    if daily and supervised:
+                        self.assertEqual(marker.read_text(), slot.id)
+                        self.assertFalse(alerts)
+                        self.assertFalse(uploads)
+                        return
+                    self.assertFalse(marker.exists())
                     partial = history.read(slot.id)
                     self.assertTrue(Path(partial.artifact).is_file())
                     self.assertEqual((partial.status, partial.delivery_attempts), ("partial_success", 0))

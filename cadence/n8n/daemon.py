@@ -12,6 +12,7 @@ from time import sleep
 from zoneinfo import ZoneInfo
 
 from cadence.schedule import DailySchedule
+from .power import keep_awake
 
 ZONE = ZoneInfo("Asia/Kolkata")
 AT = time(8)
@@ -84,18 +85,21 @@ def serve(home, params):
             command.append("--catch-up")
             if previous is not None:
                 command.append("--ensure-editor")
-        subprocess.run(command, check=True)
+        subprocess.run(command, check=True, env={**os.environ, "CADENCE_RESUME_SLOT": slot.id})
 
     previous = None
     last_day = None
+    next_check = None
     (home / "ready-pid").write_text(str(os.getpid()))
     print("Cadence ready | 08:00 Asia/Kolkata | first eligible date", first)
     while True:
         now = datetime.now(ZONE)
-        # Wall time includes Mac sleep. No database polling between runs.
+        # Wall time includes Mac sleep.
         waking = previous is None or (now - previous).total_seconds() > 35
         if now.time() >= AT and last_day != now.date():
             last_day = now.date()
+            next_check = now
+            checks_left = 40  # Cover the 30-minute n8n generation wait plus startup time.
             try:
                 dispatch(home, now, first, waking, execute)
             except subprocess.CalledProcessError as error:
@@ -104,10 +108,25 @@ def serve(home, params):
             except (Exception, SystemExit) as error:
                 print(now.isoformat(), "Daily dispatch stopped", type(error).__name__,
                       "Check the checkout and daily launch marker.")
+        if next_check is not None and (now >= next_check or waking):
+            from .wake import check_pending
+
+            next_check = None
+            # Dispatch may have blocked through sleep or even a date change.
+            current = datetime.now(ZONE)
+            slot = due_slot(current, AT, first)
+            if slot and current.date() == last_day:
+                checks_left -= 1
+                try:
+                    if check_pending(home, params, slot, final=checks_left == 0):
+                        next_check = datetime.now(ZONE) + timedelta(minutes=1)
+                except (OSError, subprocess.SubprocessError) as error:
+                    print("Check the local handoff marker and alerts", slot.id, type(error).__name__)
         previous = now
         sleep(10)
 
 
+@keep_awake()
 def run_scheduled(scheduled_at, catch_up, start_editor):
     from .keychain import credentials
     from .supabase import HOME, main

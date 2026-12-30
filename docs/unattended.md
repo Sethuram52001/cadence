@@ -40,7 +40,17 @@ The n8n schedule triggers ingest, generation through Luna and private Storage
 publication. The Mac must be logged in with network and Keychain access.
 The LaunchAgent starts a fresh Python process for each scheduled run.
 Update the checkout between runs. Restart an already loaded LaunchAgent
-between runs to pick up changes to the scheduler itself.
+between runs to pick up changes to the scheduler itself. For the wake
+recovery update, run `.venv/bin/python -m cadence.n8n.daemon stop`, then
+`.venv/bin/python -m cadence.n8n.daemon start` and check `daemon health`.
+An older scheduler continues to alert on an interrupted handoff.
+
+During the scheduled run and individual recovery checks, Cadence uses
+`caffeinate -i` to prevent idle system sleep. The display can sleep.
+The assertion ends when the worker finishes or exits, with a one-hour
+limit. Closing the lid, forced sleep or a maintenance wake can still
+interrupt work. Cadence does not wake a sleeping Mac at 08:00.
+
 After a missed trigger, startup or wake checks today's queue and can request
 today's run. Earlier days are skipped. The feed window ends at 08:00 IST.
 Cadence filters out story links from the last two daily briefs. If no eligible
@@ -53,9 +63,9 @@ and delivery outcome differ. A dedicated CLI history view is deferred.
 Apple Notes pickup runs independently on the iPhone.
 If the Mac wakes after pickup, run the Shortcut again after publication.
 
-A local dated marker prevents automatic retries after a failure. Check the
-queue, run history and Storage before attempting recovery. A failed credential
-check or unavailable database can leave an n8n execution waiting.
+A dated launch marker prevents a second daily dispatch. A failed credential
+check or unavailable database can leave an n8n execution waiting. Check the
+queue, run history and Storage before attempting manual recovery.
 
 Use the n8n request ID printed by the worker to inspect its queue entries.
 
@@ -73,9 +83,33 @@ If a step is past the workflow wait window, check the child execution
 and worker log. A running step may still be active. A missing callback
 acknowledgement can mean that n8n received it and the response was lost.
 If a saved successful step has an already queued successor, the worker
-can continue with that successor. Otherwise review the execution before
-resending a callback or attempting recovery. Restoring database access
-does not start recovery.
+can continue with that successor. For an interrupted scheduled
+handoff, check the worker log for pending publication before intervening.
+Restoring database access alone never retries a failed delivery.
+
+## Resume an interrupted publication
+
+With migration 004 installed, the scheduled worker writes a private
+`results/daily-YYYY-MM-DD/.publish-pending` marker after saving the draft
+and its receipt. It removes the marker when it claims the first publish
+action. If interrupted in between, the LaunchAgent checks the handoff
+after worker exit, on startup or wake, and about once a minute while
+pending. It makes up to 40 checks per scheduler session for that day.
+This covers the 30-minute n8n generation wait after a lost callback.
+
+Only today's original scheduled request with a successful generation,
+a matching draft and receipt, zero delivery attempts and a queued first
+publish action can continue. Cadence claims that action, checks Storage
+and accepts matching bytes without uploading. A missing-key response
+allows a first create-only upload with exact readback. The original
+occurrence, saved draft and any partial-success record are preserved.
+No model or fresh workflow is invoked.
+
+Conflicting content, an already claimed action, an ambiguous send or
+an expired recovery window requires review. Check the log and n8n
+Executions. If the n8n wait already expired, the execution may show
+an error even when Storage readback succeeded. Use the saved-brief
+procedure below before considering another upload.
 
 ## Failure alerts
 

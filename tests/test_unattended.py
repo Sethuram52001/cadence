@@ -24,6 +24,7 @@ class UnattendedTests(unittest.TestCase):
             marker.write_text("daily-tech-brief:" + instant)
             with (
                 patch("sys.argv", ["daemon", "run-scheduled", instant, "--catch-up"]),
+                patch("subprocess.Popen"),
                 patch("cadence.n8n.daemon.datetime", wraps=datetime) as clock,
                 patch("cadence.n8n.supabase.HOME", home),
                 patch("cadence.n8n.supabase.main") as run,
@@ -83,6 +84,8 @@ class UnattendedTests(unittest.TestCase):
                 serve(home, {"project": "example"})
             credentials.assert_not_called()
             run_child.assert_called_once()
+            self.assertEqual(run_child.call_args.kwargs["env"]["CADENCE_RESUME_SLOT"],
+                             "daily-tech-brief:2026-12-29T02:30:00+00:00")
             self.assertEqual(run_child.call_args.args[0], [
                 sys.executable, "-u", "-m", "cadence.n8n.daemon", "run-scheduled",
                 "2026-12-29T02:30:00+00:00", "--catch-up",
