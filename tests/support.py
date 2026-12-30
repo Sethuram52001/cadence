@@ -33,6 +33,13 @@ def reply(request):
                         for a in request["articles"][:request["count"]]]}
 
 
+def weekly_reply(request):
+    result = reply(request)
+    for story in result["stories"]:
+        story["depth"] = "The measurements show how the change affects production request latency. " * 11
+    return result
+
+
 def _transport(generate):
     """Serialize fixture objects as a provider would, preserving raw text test cases."""
     def send(provider, request, audit):

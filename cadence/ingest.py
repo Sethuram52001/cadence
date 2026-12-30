@@ -13,6 +13,7 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import urljoin, urlsplit
 from xml.etree import ElementTree as ET
 
+from .editions import edition_for
 from .guardrails import decode_document
 from .pool import eligible, freeze
 
@@ -54,7 +55,7 @@ ATOM = "{http://www.w3.org/2005/Atom}"
 ENCODED = "{http://purl.org/rss/1.0/modules/content/}encoded"
 
 
-def _articles(channel, cutoff, full_text):
+def _articles(channel, cutoff, full_text, edition):
     atom = channel.tag == ATOM + "feed"
     tag = ATOM + "entry" if atom else "item"
     for item in channel:
@@ -68,7 +69,7 @@ def _articles(channel, cutoff, full_text):
             published = parsedate_to_datetime(item.findtext("pubDate") or "")
         if published.utcoffset() is None:
             raise ValueError("Publication time requires a UTC offset")
-        if not eligible(published, cutoff):
+        if not eligible(published, cutoff, edition):
             continue
         if atom:
             url = next((link.get("href") for link in item.findall(ATOM + "link")
@@ -118,7 +119,7 @@ def _validate_url(url):
         raise ValueError("Expected an HTTPS publisher hostname")
 
 
-def _listing(publisher, feed, cutoff, fetch):
+def _listing(publisher, feed, cutoff, fetch, edition):
     first = url = feed["url"]
     pages = []
     seen = set()
@@ -129,7 +130,7 @@ def _listing(publisher, feed, cutoff, fetch):
             raise ValueError("Incomplete feed pagination")
         seen.add(url)
         channel = _channel(fetch(url))
-        articles = list(_articles(channel, cutoff, feed.get("full_text")))
+        articles = list(_articles(channel, cutoff, feed.get("full_text"), edition))
         links = channel.findall(ATOM + "link[@rel='next']")
         if len(links) > 1 or (links and not links[0].get("href")):
             raise ValueError("Ambiguous feed pagination")
@@ -182,11 +183,12 @@ def collect(config, cutoff: datetime, *, fetch=None):
                 or feed.get("full_text") not in (None, "summary", "description")):
             raise ValueError("Invalid feed configuration")
         _validate_url(feed.get("url"))
+    edition = edition_for(workflow.get("id"))
     data = dict(config, cutoff=cutoff.isoformat(), listings=[])
     data.pop("feeds")
     for publisher in publishers:
         try:
-            listing = _listing(publisher, sources[publisher], cutoff, fetch or _fetch)
+            listing = _listing(publisher, sources[publisher], cutoff, fetch or _fetch, edition)
         except TransientFeedError as error:
             raise TransientFeedError(f"{publisher}: {error}") from None
         except FeedError as error:

@@ -1,7 +1,7 @@
 import json
 from unittest.mock import patch
 
-from tests.support import CliTest, reply, sample
+from tests.support import CliTest, reply, sample, weekly_reply
 
 
 class BriefTest(CliTest):
@@ -189,3 +189,94 @@ class BriefTest(CliTest):
         self.assertIn("Python 3.15", err)
         self.assertFalse(out)
         self.assertFalse(self.output.exists())
+
+    def test_weekly_reads_use_seven_days_and_allow_fewer_than_five_picks(self):
+        data = sample()
+        data["workflow"]["id"] = "weekly-engineering-reads"
+        data["cutoff"] = "2026-12-19T08:00:00+05:30"
+        articles = data["listings"][0]["pages"][0]["articles"]
+        dates = ("2026-12-12T08:00:00+05:30", "2026-12-14T08:00:00+05:30",
+                 "2026-12-15T08:00:00+05:30", "2026-12-12T07:59:59+05:30",
+                 "2026-12-19T08:00:01+05:30", "2026-12-17T08:00:00+05:30")
+        for article, published in zip(articles, dates, strict=True):
+            article["published"] = published
+
+        def curate(provider, request, audit):
+            audit.check(json.dumps(request))
+            self.assertEqual([a["title"] for a in request["articles"]],
+                             ["Story 0", "Story 1", "Story 2", "Story 5"])
+            self.assertIn("transferable", request["instructions"])
+            return {"stories": weekly_reply(request)["stories"][:2]}
+
+        code, out, err = self.run_cli(data, {"fake": curate})
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out.startswith("# Weekly Engineering Reads\n"))
+        self.assertEqual(out.count("### ["), 2)
+        self.assertIn("https://example.org/story/0", out)
+
+    def test_weekly_target_defaults_to_five_and_respects_available_articles(self):
+        for available, requested, expected in ((7, None, 5), (7, 9, 5), (2, 5, 2), (7, 3, 3)):
+            with self.subTest(available=available, requested=requested):
+                data = sample(available)
+                del data["shared"]["count"]
+                data["workflow"]["id"] = "weekly-engineering-reads"
+                if requested is not None:
+                    data["workflow"]["count"] = requested
+
+                def curate(provider, request, audit):
+                    audit.check(json.dumps(request))
+                    self.assertEqual(request["count"], expected)
+                    return weekly_reply(request)
+
+                code, out, err = self.run_cli(data, {"fake": curate})
+                self.assertEqual(code, 0, err)
+                self.assertEqual(out.count("### ["), expected)
+
+    def test_weekly_guidance_checks_the_combined_length_of_each_pick(self):
+        data = sample()
+        data["workflow"].update(id="weekly-engineering-reads", count=1)
+        for words in (3, 99, 100, 150, 151, 230):
+            with self.subTest(words=words):
+                def curate(provider, request, audit):
+                    audit.check(json.dumps(request))
+                    result = weekly_reply(request)
+                    result["stories"][0].update(overview="The finding.", depth="Evidence. " * (words - 2))
+                    return result
+
+                code, out, err = self.run_cli(data, {"fake": curate})
+                if 100 <= words <= 150:
+                    self.assertEqual(code, 0, err)
+                    self.assertIn("Story 0", out)
+                else:
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("100", err)
+                    self.assertFalse(out)
+
+    def test_weekly_retry_reports_the_observed_count_without_repeating_model_text(self):
+        data = sample()
+        data["workflow"].update(id="weekly-engineering-reads", count=1, corrective_retries=1)
+
+        def curate(provider, request, audit):
+            audit.check(json.dumps(request))
+            if "validation_feedback" in request:
+                feedback = request["validation_feedback"]
+                self.assertEqual(feedback["code"], "guidance_length")
+                self.assertIn("202 words", feedback["expected"])
+                self.assertNotIn("Confidential", str(feedback))
+                return weekly_reply(request)
+            result = reply(request)
+            result["stories"][0]["depth"] = "Confidential " * 200
+            return result
+
+        code, out, err = self.run_cli(data, {"fake": curate})
+        self.assertEqual(code, 0, err)
+        self.assertIn("Story 0", out)
+
+    def test_empty_week_produces_an_edition_without_contacting_the_model(self):
+        data = sample()
+        data["workflow"]["id"] = "weekly-engineering-reads"
+        data["listings"][0]["pages"][0]["articles"] = []
+        code, out, err = self.run_cli(data, {"fake": lambda *_: self.fail("generated")})
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out.startswith("# Weekly Engineering Reads\n"))
+        self.assertIn("No articles met the selection criteria", out)
