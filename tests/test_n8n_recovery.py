@@ -113,6 +113,72 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual((run.status, run.delivery_attempts), ("published", 1))
         self.assertEqual(self.storage.uploads, [])
 
+    def resume(self, requests=None):
+        from cadence.n8n.recovery import resume_first_publication
+
+        def generated_artifacts(path):
+            self.assertEqual(path, str(self.draft))
+            return [REQUEST] if requests is None else requests
+
+        return resume_first_publication(self.history, generated_artifacts, self.storage, self.work,
+                                        OCCURRENCE)
+
+    def test_interrupted_handoff_resumes_the_first_delivery_under_the_original_run(self):
+        self.history.run = replace(self.history.run, status="partial_success", delivery_attempts=0)
+        self.history.partial_successes = [0]
+        run = self.resume()
+        self.assertEqual((run.id, run.status, run.delivery_attempts), (OCCURRENCE.id, "published", 1))
+        self.assertEqual(self.history.origins, [(1, "initial")])
+        self.assertEqual(self.history.partial_successes, [0])
+        self.assertEqual(self.storage.uploads, [(PATH, BRIEF)])
+
+    def test_wake_requires_receipt_even_when_storage_matches(self):
+        self.history.run = replace(self.history.run, status="ready", delivery_attempts=0)
+        self.draft.with_suffix(".sha256").unlink()
+        self.storage.reply = (200, BRIEF)
+        with self.assertRaisesRegex(ValueError, "receipt"):
+            self.resume()
+        self.assertEqual(self.history.run.status, "ready")
+
+    def test_wake_cannot_take_over_a_manual_generation_request(self):
+        request = "dbd7e1b7-f414-4d46-936b-1f331f2f9f40"
+        self.draft.parent.parent.rename(self.work / request)
+        self.draft = self.work / request / "artifacts" / self.draft.name
+        self.history.run = replace(self.history.run, status="ready", delivery_attempts=0,
+                                   artifact=str(self.draft))
+        with self.assertRaisesRegex(ValueError, "generation record"):
+            self.resume([request])
+        self.assertEqual(self.storage.uploads, [])
+
+    def test_wake_reconciles_an_object_that_appears_before_partial_delivery(self):
+        self.history.run = replace(self.history.run, status="partial_success", delivery_attempts=0)
+        self.storage = Mock()
+        self.storage.request.side_effect = [MISSING, (200, BRIEF)]
+        run = self.resume()
+        self.assertEqual((run.status, run.delivery_attempts), ("published", 0))
+        self.assertEqual(self.history.origins, [])
+
+    def test_wake_cannot_repeat_an_unconfirmed_delivery(self):
+        self.history.run = replace(self.history.run, status="ready", delivery_attempts=0)
+        self.storage.after_upload = lambda: setattr(self.storage, "reply", MISSING)
+        with self.assertRaises(UncertainDelivery):
+            self.resume()
+        self.assertEqual(self.history.run.status, "partial_success")
+        self.assertEqual(self.history.failures, [(OCCURRENCE.id, 1, "UncertainDelivery")])
+        with self.assertRaisesRegex(ValueError, "unattempted"):
+            self.resume()
+        self.assertEqual(self.storage.uploads, [(PATH, BRIEF)])
+
+    def test_wake_rejects_conflicting_or_unknown_storage_before_first_create(self):
+        self.history.run = replace(self.history.run, status="ready", delivery_attempts=0)
+        for reply in [(200, b"Another brief"), (403, b"Denied"), (503, b"Unavailable")]:
+            with self.subTest(reply=reply):
+                self.storage.reply = reply
+                with self.assertRaises(UncertainDelivery):
+                    self.resume()
+        self.assertEqual(self.history.origins, [])
+        self.assertEqual(self.storage.uploads, [])
+
     def test_even_a_missing_response_needs_independent_absence_confirmation(self):
         with self.assertRaises(UncertainDelivery):
             self.recover()

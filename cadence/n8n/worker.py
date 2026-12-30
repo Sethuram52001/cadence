@@ -211,6 +211,9 @@ def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, chi
             verify_expired_ingest(queue, previous_id, child_terminated, now=datetime.now(UTC))
         run_id = str(uuid4())
     folder = work.resolve() / run_id
+    supervised = (scheduled and child_terminated is None and publication_history_enabled
+                  and os.environ.get("CADENCE_RESUME_SLOT") == occurrence.id)
+    handoff = folder / ".publish-pending"
     source = folder / "articles.json"
     files = BriefArtifacts(folder, source, workflow)
     engine = ExecutionEngine(history, files.generate, clock=lambda: datetime.now(UTC))
@@ -227,6 +230,9 @@ def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, chi
                 engine.mark_partial(occurrence.id)
 
     def alert(step, outcome):
+        if step == "publish" and supervised and handoff.is_file():
+            print("Publication handoff pending. Waiting for the scheduled resume check.", flush=True)
+            return
         if report_alert is None:
             return
         try:
@@ -299,6 +305,8 @@ def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, chi
             key = request, step, attempt
             delivery_started = False
             try:
+                if supervised and expected == "publish" and expected_attempt == 1:
+                    handoff.unlink(missing_ok=True)
                 if (request, step, attempt, scenario, prior) != (
                     run_id, expected, expected_attempt, "live", reference,
                 ):
@@ -387,6 +395,10 @@ def _run(config_path, work, dsn, storage, *, resume_id, scheduled, catch_up, chi
                     alert(expected, outcome)
                 raise RuntimeError(f"Check n8n and history for {occurrence.id}") from None
             try:
+                # Only the daily request can resume, and only until its first publish claim.
+                if expected == "generate" and supervised:
+                    with handoff.open("x") as marker:
+                        marker.write(occurrence.id)
                 finish_action(queue, key, callback, "succeeded", reference)
             except Exception:
                 if expected == "generate" and publication_history_enabled:
