@@ -11,6 +11,7 @@ import re
 import sys
 from typing import Protocol
 
+from .editions import DAILY
 from .execution import ExecutionEngine, History, Occurrence, RetryablePublication, Run, UncertainDelivery
 
 
@@ -23,11 +24,11 @@ class PublicationHistory(History, Protocol):
 
 class BriefDestination:
     def __init__(self, storage, day: date, content: bytes, confirmed_absent: bool, *,
-                 allow_retry: bool = False):
+                 allow_retry: bool = False, edition=DAILY):
         self.confirmed_absent = confirmed_absent
         self.allow_retry = allow_retry
         self.storage = storage
-        self.path = f"cadence-briefs/daily/{day.isoformat()}.md"
+        self.path = edition.storage_path(day)
         self.content = content
 
     def readback(self):

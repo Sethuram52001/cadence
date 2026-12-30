@@ -3,25 +3,26 @@
 from hashlib import sha256
 from pathlib import Path
 
+from cadence.editions import DAILY
 from cadence.notes import MAX_BRIEF_BYTES
 
 
-def _brief_bytes(draft: Path) -> bytes:
+def _brief_bytes(draft: Path, edition) -> bytes:
     with draft.open("rb") as stream:
         content = stream.read(MAX_BRIEF_BYTES + 1)
-    if len(content) > MAX_BRIEF_BYTES or not content.decode("utf-8").startswith("# Technology Brief\n"):
-        raise ValueError("Saved file is not a valid Technology Brief")
+    if len(content) > MAX_BRIEF_BYTES or not content.decode("utf-8").startswith(f"# {edition.title}\n"):
+        raise ValueError(f"Saved file has an invalid {edition.title} heading or size")
     return content
 
 
-def save_receipt(draft: Path) -> None:
-    digest = sha256(_brief_bytes(draft)).hexdigest()
+def save_receipt(draft: Path, *, edition=DAILY) -> None:
+    digest = sha256(_brief_bytes(draft, edition)).hexdigest()
     with draft.with_suffix(".sha256").open("x", encoding="ascii") as receipt:
         receipt.write(digest + "\n")
 
 
-def read_draft(draft: Path) -> tuple[bytes, bool]:
-    content = _brief_bytes(draft)
+def read_draft(draft: Path, *, edition=DAILY) -> tuple[bytes, bool]:
+    content = _brief_bytes(draft, edition)
     receipt_path = draft.with_suffix(".sha256")
     if receipt_path.is_symlink():
         raise ValueError("Saved brief has an unexpected integrity receipt")
